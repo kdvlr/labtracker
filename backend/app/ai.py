@@ -44,6 +44,42 @@ If a result is printed as a detection/reporting limit rather than a measurement
 Always report the unit exactly as printed; only use null if no unit is shown.
 Always report the 1-indexed page number of the PDF/image where you found the result in the "page_number" field. If page number is unknown or not applicable, default to 1."""
 
+PASTE_EXTRACTION_SYSTEM = """You clean, validate, and extract structured lab test results from raw pasted text.
+The input may be messy copy-pasted text from a patient portal (MyChart, Quest, LabCorp, Kaiser, Apple Health),
+a spreadsheet/CSV/TSV, a multi-date trend table, an email, WhatsApp message, JSON, or unstructured notes.
+It may contain MULTIPLE DATES and MULTIPLE VALUES per biomarker.
+
+Return ONLY valid JSON, no prose, no markdown fences, matching this schema:
+{
+  "lab_name": "string or null",
+  "patient_name": "string or null",
+  "cleaning_notes": ["short plain-language note on what was cleaned/normalized"],
+  "results": [
+    {
+      "test_name": "string, cleaned biomarker name",
+      "taken_at": "YYYY-MM-DD or null",
+      "value": number or null,
+      "value_text": "string or null",
+      "unit": "string (e.g. mg/dL, %, g/dL) or empty string if none shown",
+      "qualifier": "<, >, or null",
+      "ref_low": number or null,
+      "ref_high": number or null,
+      "flag": "H, L, or null"
+    }
+  ]
+}
+
+Rules:
+1. MULTI-DATE UNPIVOTING: If the input is a table or grid with multiple date columns (e.g. biomarkers in rows and dates across columns, or multiple readings per biomarker), emit ONE result object per (test_name, taken_at, value) cell. Never collapse multiple dates into one row.
+2. DATE NORMALIZATION: Normalize every date to strict YYYY-MM-DD (e.g. "Oct 14, 2025" -> "2025-10-14", "10/14/25" -> "2025-10-14", "14-Mar-2024 08:15 AM" -> "2024-03-14"). If a row genuinely has no date in the input, set "taken_at" to null.
+3. CLEANING NOISE: Strip portal UI clutter ("View trend", "Standard Range", "Normal", "Abnormal", "Out of Range", "Final result", footnotes, extra whitespace, stray asterisks/bullets). Clean numbers with thousands separators ("1,250" -> 1250) and split attached flags ("142 H" -> value: 142, flag: "H"; "3.2 L" -> value: 3.2, flag: "L").
+4. NUMERIC VS QUALITATIVE: Numbers must be JSON numbers (not strings). For qualitative/textual results ("Negative", "Trace", "Non-Reactive", "B+", "Yellow", "Not detected"), set "value" to null and put the cleaned text in "value_text". For numeric results, set "value_text" to null.
+5. DETECTION LIMITS: For "<0.01", ">90", "<=5", put the bare number in "value" and "<" or ">" in "qualifier".
+6. REFERENCE RANGES: Split "70-99" or "70 - 99" into ref_low: 70, ref_high: 99. For "<200" or "<=200", set ref_low: null, ref_high: 200. For ">40" or ">=40", set ref_low: 40, ref_high: null.
+7. SKIP EMPTY/NON-RESULT ROWS: Skip blank cells, "--", "N/A", "Pending", "TNP", "See note", section headers, and commentary without an actual lab value.
+8. UNITS: Preserve the exact unit printed for each biomarker (including when a unit is printed once in the row label or column header and applies to all date columns for that biomarker).
+9. CLEANING NOTES: Include 1-4 brief notes summarizing what was cleaned (e.g., "Unpivoted 3 date columns", "Removed portal labels and empty cells", "Normalized dates to YYYY-MM-DD")."""
+
 QA_SYSTEM = """You are a careful assistant helping someone understand their (or
 their family's) lab test results over time. You are given structured historical
 data. Answer the user's question grounded ONLY in that data.
@@ -222,13 +258,13 @@ def _anthropic_extract(key: str, model: str, data: bytes, mime: str, system_prom
     return _extract_json(text)
 
 
-def _anthropic_chat(key: str, model: str, system: str, prompt: str) -> str:
+def _anthropic_chat(key: str, model: str, system: str, prompt: str, max_tokens: int = 2000) -> str:
     import anthropic
 
     client = anthropic.Anthropic(api_key=key)
     msg = client.messages.create(
         model=model,
-        max_tokens=2000,
+        max_tokens=max_tokens,
         system=system,
         messages=[{"role": "user", "content": prompt}],
     )
@@ -375,6 +411,30 @@ def chat(provider: str, model: Optional[str], key: Optional[str], system: str, p
     if provider == "openai":
         return _openai_chat(key, model, system, prompt)
     return _gemini_chat(key, model, system, prompt)
+
+
+def extract_from_text(
+    provider: str,
+    model: Optional[str],
+    key: Optional[str],
+    raw_text: str,
+    system_prompt: Optional[str] = None,
+) -> dict:
+    """Clean, validate, and extract multi-date lab results from raw pasted text."""
+    provider, model, key = resolve(provider, model, key)
+    sys_prompt = system_prompt or PASTE_EXTRACTION_SYSTEM
+    user_prompt = (
+        "Clean and extract all lab test results (including all dates and values) "
+        "from the following raw pasted data as JSON:\n\n"
+        f"{raw_text}"
+    )
+    if provider == "anthropic":
+        text = _anthropic_chat(key, model, sys_prompt, user_prompt, max_tokens=8000)
+    elif provider == "openai":
+        text = _openai_chat(key, model, sys_prompt, user_prompt)
+    else:
+        text = _gemini_chat(key, model, sys_prompt, user_prompt)
+    return _extract_json(text)
 
 
 import time

@@ -91,6 +91,7 @@ CREATE TABLE IF NOT EXISTS document_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
     raw_name TEXT NOT NULL,
+    raw_taken_at TEXT,
     raw_value REAL,
     raw_value_text TEXT,
     raw_unit TEXT,

@@ -2364,14 +2364,15 @@ function renderUpload(main) {
   document.querySelectorAll('[data-view="upload"]').forEach((b) => b.classList.add("active"));
   main.append(el("div", { class: "page-head" }, el("div", {}, [
     el("h1", { class: "page-title" }, "Add results"),
-    el("p", { class: "page-sub" }, "Upload a lab report for AI extraction, or type values in manually — home meter readings, paper records, values from a phone call."),
+    el("p", { class: "page-sub" }, "Upload a lab report, paste raw data from any portal or table (multiple dates supported), or enter values manually."),
   ])));
 
   const mode = state._addMode || "upload";
-  main.append(el("div", { class: "tabs", style: "max-width:440px;margin-bottom:20px" }, [
-    ["upload", "📄 Upload report"], ["manual", "✍️ Manual entry"],
+  main.append(el("div", { class: "tabs", style: "max-width:560px;margin-bottom:20px" }, [
+    ["upload", "📄 Upload report"], ["paste", "📋 Paste raw data"], ["manual", "✍️ Manual entry"],
   ].map(([k, l]) => el("button", { class: "tab" + (mode === k ? " active" : ""), onclick: () => { state._addMode = k; render(); } }, l))));
 
+  if (mode === "paste") return renderPasteImport(main);
   if (mode === "manual") return renderManualEntry(main);
 
   const memberSel = el("select");
@@ -2625,6 +2626,266 @@ function renderUpload(main) {
   main.append(card, reviewMount);
 }
 
+// ---------------- paste raw data (auto validate, clean & import) ----------------
+function renderPasteImport(main) {
+  const memberSel = el("select");
+  for (const m of state.members) {
+    memberSel.append(el("option", { value: m.id, ...(m.id === state.activeMember ? { selected: "" } : {}) }, m.name));
+  }
+
+  const fallbackDateInput = el("input", { type: "date", value: "" });
+  const rawInput = el("textarea", {
+    rows: 10,
+    class: "paste-raw-textarea",
+    placeholder:
+      "Paste any raw lab data here — single or multiple dates, portal copy-paste (MyChart, Quest, LabCorp), CSV/TSV, spreadsheets, emails, or notes.\n\n" +
+      "Example (multi-date table):\n" +
+      "Test              2024-03-12   2025-02-18   2026-01-10   Unit\n" +
+      "Glucose           94           98           102 H        mg/dL\n" +
+      "HbA1c             5.4          5.5          5.7          %\n" +
+      "LDL Cholesterol   118          105          96           mg/dL",
+  });
+
+  const statusMount = el("div", { style: "margin-top: 14px;" });
+  const resultMount = el("div", { style: "margin-top: 16px;" });
+
+  const clearBtn = el("button", {
+    type: "button",
+    class: "btn btn-quiet",
+    onclick: () => {
+      rawInput.value = "";
+      statusMount.innerHTML = "";
+      resultMount.innerHTML = "";
+      rawInput.focus();
+    },
+  }, "Clear");
+
+  const importBtn = el("button", {
+    type: "button",
+    class: "btn btn-primary",
+    onclick: async () => {
+      const rawText = rawInput.value.trim();
+      if (!rawText) return toast("Paste some raw lab data first");
+      if (!memberSel.value) return toast("Add a family member first");
+
+      importBtn.disabled = true;
+      clearBtn.disabled = true;
+      resultMount.innerHTML = "";
+      statusMount.innerHTML = "";
+      statusMount.append(el("div", { class: "paste-progress" }, [
+        el("span", { class: "spinner" }),
+        el("span", {}, " Cleaning, validating & importing data across all detected dates…"),
+      ]));
+
+      try {
+        const res = await api("/paste-import", {
+          method: "POST",
+          body: {
+            member_id: Number(memberSel.value),
+            raw_text: rawText,
+            default_date: fallbackDateInput.value || null,
+          },
+        });
+        statusMount.innerHTML = "";
+        renderPasteImportResult(resultMount, res, () => {
+          rawInput.value = "";
+          resultMount.innerHTML = "";
+          rawInput.focus();
+        });
+        if (res.counts.imported > 0) {
+          toast(`Imported ${res.counts.imported} result${res.counts.imported === 1 ? "" : "s"}`);
+        } else if (res.counts.duplicates > 0 && res.counts.needs_review === 0) {
+          toast("All pasted results were already on file");
+        }
+      } catch (e) {
+        statusMount.innerHTML = "";
+        statusMount.append(el("div", { class: "warn", style: "margin-top: 8px;" }, "Error: " + (e.message || "Failed to import pasted data")));
+      } finally {
+        importBtn.disabled = false;
+        clearBtn.disabled = false;
+      }
+    },
+  }, "✨ Validate, clean & import");
+
+  const card = el("div", { class: "card" }, [
+    el("div", { class: "row" }, [
+      el("div", { class: "field" }, [el("label", {}, "Family member"), memberSel]),
+      el("div", { class: "field" }, [
+        el("label", {}, "Fallback date (optional)"),
+        fallbackDateInput,
+        el("div", { class: "field-hint" }, "Only used for rows where no date appears in the pasted text."),
+      ]),
+    ]),
+    el("div", { class: "field", style: "margin-top: 8px;" }, [
+      el("label", {}, "Raw lab data"),
+      rawInput,
+      el("div", { class: "field-hint" }, "Automatically unpivots multi-date tables, strips portal clutter, normalizes units, skips duplicates, and imports verified results."),
+    ]),
+    el("div", { class: "paste-actions" }, [importBtn, clearBtn]),
+    statusMount,
+  ]);
+
+  main.append(card, resultMount);
+}
+
+function renderPasteImportResult(mount, res, onReset) {
+  mount.innerHTML = "";
+  const c = res.counts || { total: 0, imported: 0, duplicates: 0, needs_review: 0 };
+
+  const pills = [
+    el("span", { class: "pill " + (c.imported > 0 ? "pill-green" : "pill-grey") }, `✓ ${c.imported} imported`),
+    c.duplicates > 0 ? el("span", { class: "pill pill-grey" }, `↷ ${c.duplicates} duplicate${c.duplicates === 1 ? "" : "s"} skipped`) : null,
+    c.needs_review > 0 ? el("span", { class: "pill pill-warn" }, `⚠️ ${c.needs_review} need review`) : null,
+    res.dates_found?.length
+      ? el("span", { class: "pill pill-grey" }, `📅 ${res.dates_found.length} date${res.dates_found.length === 1 ? "" : "s"}: ${res.dates_found.map(fmtDate).join(", ")}`)
+      : null,
+  ].filter(Boolean);
+
+  const summaryCard = el("div", { class: "card paste-summary-card" }, [
+    el("div", { class: "paste-summary-head" }, [
+      el("h3", { style: "margin: 0; font-size: 16px;" },
+        c.imported > 0
+          ? `Import complete for ${res.member_name}`
+          : (c.needs_review > 0 ? `Cleaned ${c.total} rows — review needed` : "Already up to date")),
+      el("div", { class: "paste-summary-pills" }, pills),
+    ]),
+    res.cleaning_notes?.length
+      ? el("div", { class: "paste-cleaning-notes" }, [
+          el("span", { class: "paste-cleaning-label" }, "Cleaned:"),
+          ...res.cleaning_notes.map((n) => el("span", { class: "paste-note-chip" }, n)),
+        ])
+      : null,
+    res.name_mismatch
+      ? el("div", { class: "settings-warn", style: "margin-top: 10px;" },
+          "The pasted text appears to name a different patient than the selected profile, so rows were held for review.")
+      : null,
+  ].filter(Boolean));
+
+  const formatVal = (it) => {
+    if (it.value == null && it.value_text) return it.value_text;
+    const q = it.qualifier || "";
+    const base = `${q}${it.value}${it.unit ? " " + it.unit : ""}`;
+    if (it.value_canonical != null && it.canonical_unit && it.unit && it.unit.toLowerCase() !== it.canonical_unit.toLowerCase()) {
+      return `${base} → ${Number(it.value_canonical.toFixed(2))} ${it.canonical_unit}`;
+    }
+    return base;
+  };
+
+  // Imported results table
+  if (res.imported?.length) {
+    const tableRows = res.imported.map((it) => {
+      const flagPill = it.flag === "H"
+        ? el("span", { class: "status-badge high" }, "High")
+        : it.flag === "L"
+          ? el("span", { class: "status-badge low" }, "Low")
+          : el("span", { class: "status-badge good" }, "In range");
+      return el("tr", {}, [
+        el("td", {}, [
+          el("strong", {}, it.matched_name || it.test_name),
+          it.matched_name && it.matched_name.toLowerCase() !== it.test_name.toLowerCase()
+            ? el("span", { class: "muted-inline", style: "margin-left: 6px; font-size: 12px;" }, `(${it.test_name})`)
+            : null,
+        ].filter(Boolean)),
+        el("td", { style: "white-space: nowrap;" }, it.taken_at ? fmtDate(it.taken_at) : "—"),
+        el("td", { style: "font-variant-numeric: tabular-nums;" }, formatVal(it)),
+        el("td", {}, flagPill),
+      ]);
+    });
+
+    summaryCard.append(el("div", { class: "paste-table-section" }, [
+      el("div", { class: "paste-section-title" }, `Imported (${res.imported.length})`),
+      el("div", { class: "md-table-wrap" }, [
+        el("table", { class: "md-table paste-result-table" }, [
+          el("thead", {}, el("tr", {}, [
+            el("th", {}, "Biomarker"),
+            el("th", {}, "Date"),
+            el("th", {}, "Value"),
+            el("th", {}, "Status"),
+          ])),
+          el("tbody", {}, tableRows),
+        ]),
+      ]),
+    ]));
+  }
+
+  // Needs review table
+  if (res.needs_review?.length) {
+    const revRows = res.needs_review.map((it) => el("tr", {}, [
+      el("td", {}, el("strong", {}, it.test_name)),
+      el("td", { style: "white-space: nowrap;" }, it.taken_at ? fmtDate(it.taken_at) : "Missing"),
+      el("td", { style: "font-variant-numeric: tabular-nums;" }, formatVal(it)),
+      el("td", { style: "color: var(--low); font-size: 12.5px;" }, it.error_reason || "Needs review"),
+    ]));
+
+    summaryCard.append(el("div", { class: "paste-table-section" }, [
+      el("div", { class: "paste-section-title", style: "color: var(--low);" }, `Held for review (${res.needs_review.length})`),
+      el("div", { class: "md-table-wrap" }, [
+        el("table", { class: "md-table paste-result-table" }, [
+          el("thead", {}, el("tr", {}, [
+            el("th", {}, "Raw Test"),
+            el("th", {}, "Date"),
+            el("th", {}, "Value"),
+            el("th", {}, "Reason"),
+          ])),
+          el("tbody", {}, revRows),
+        ]),
+      ]),
+    ]));
+  }
+
+  // Skipped duplicates (compact list)
+  if (res.duplicates?.length) {
+    const dupContent = el("div", { class: "md-table-wrap" }, [
+      el("table", { class: "md-table paste-result-table" }, [
+        el("thead", {}, el("tr", {}, [
+          el("th", {}, "Biomarker"),
+          el("th", {}, "Date"),
+          el("th", {}, "Value"),
+        ])),
+        el("tbody", {}, res.duplicates.map((it) => el("tr", {}, [
+          el("td", {}, it.matched_name || it.test_name),
+          el("td", { style: "white-space: nowrap;" }, it.taken_at ? fmtDate(it.taken_at) : "—"),
+          el("td", { style: "font-variant-numeric: tabular-nums;" }, formatVal(it)),
+        ]))),
+      ]),
+    ]);
+    summaryCard.append(el("div", { style: "margin-top: 12px;" }, createCollapsible(
+      "Skipped duplicates (already on file)",
+      `${res.duplicates.length}`,
+      dupContent,
+      false,
+    )));
+  }
+
+  // Bottom action buttons
+  const actions = el("div", { class: "paste-actions", style: "margin-top: 16px;" }, [
+    c.needs_review > 0
+      ? el("button", {
+          type: "button",
+          class: "btn btn-primary",
+          onclick: () => openReview({
+            id: res.document_id,
+            member_id: res.member_id,
+            filename: `Pasted Data (${res.dates_found?.length ? res.dates_found[res.dates_found.length - 1] : "Raw"})`,
+          }),
+        }, `Review ${c.needs_review} remaining item${c.needs_review === 1 ? "" : "s"}`)
+      : null,
+    el("button", {
+      type: "button",
+      class: c.needs_review > 0 ? "btn" : "btn btn-primary",
+      onclick: () => navigateTo("overview", { activeMember: res.member_id }),
+    }, `View ${res.member_name}'s results`),
+    el("button", {
+      type: "button",
+      class: "btn btn-quiet",
+      onclick: onReset,
+    }, "Paste more data"),
+  ].filter(Boolean));
+
+  summaryCard.append(actions);
+  mount.append(summaryCard);
+}
+
 // ---------------- manual entry (no AI, no document) ----------------
 function renderManualEntry(main) {
   const memberSel = el("select");
@@ -2855,9 +3116,17 @@ function renderReview(mount, doc, memberId, result, main, errorMsg, isLegacy) {
         }, `Page ${item.page_number}`)
         : null;
         
+      const datePill = item.taken_at
+        ? el("span", {
+            class: "pill pill-grey",
+            style: "font-size: 11px; padding: 2px 6px; margin-left: 6px; display: inline-block;",
+          }, fmtDate(item.taken_at))
+        : null;
+
       const rowLabel = el("div", {}, [
         el("div", { style: "font-size:13px;color:var(--muted); display:flex; align-items:center; flex-wrap:wrap; margin-bottom:4px;" }, [
           el("span", {}, item.test_name),
+          datePill,
           pageLink
         ]),
         matchSel
@@ -2904,7 +3173,8 @@ function renderReview(mount, doc, memberId, result, main, errorMsg, isLegacy) {
             unit: "",
             flag: r.flagInput.value.trim() || null,
             note: null,
-            document_item_id: r.item.id
+            document_item_id: r.item.id,
+            taken_at: r.item.taken_at || undefined,
           } : {
             test_type_id: typeId,
             value: Number(r.valInput.value),
@@ -2913,7 +3183,8 @@ function renderReview(mount, doc, memberId, result, main, errorMsg, isLegacy) {
             ref_low: r.item.ref_low ?? null,
             ref_high: r.item.ref_high ?? null,
             note: null,
-            document_item_id: r.item.id
+            document_item_id: r.item.id,
+            taken_at: r.item.taken_at || undefined,
           });
         }
         if (!items.length) { toast("No items selected for import"); commitBtn.disabled = false; commitBtn.textContent = original; return; }

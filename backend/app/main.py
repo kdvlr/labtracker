@@ -104,6 +104,23 @@ def _require_doc(conn, request: Request, doc_id: int):
     _require_member(conn, request, row["member_id"])
 
 
+def _normalize_iso_date(val: Optional[str]) -> Optional[str]:
+    """Validate and normalize a date string to YYYY-MM-DD, or return None."""
+    if not val:
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    # Strip trailing time portion if present (e.g. 2025-04-12T08:30:00 or 2025-04-12 08:30)
+    m = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})", s)
+    if m:
+        try:
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
+        except ValueError:
+            return None
+    return None
+
+
 def auto_import_items(conn, doc_id: int) -> dict:
     """Decide the rows a human would only ever rubber-stamp, and leave the rest.
 
@@ -144,17 +161,17 @@ def auto_import_items(conn, doc_id: int) -> dict:
     ).fetchall()
     out["needs_review"] = len(pending)
 
-    # Without knowing who the report belongs to or when it was taken there is
-    # nothing to import into. Both are review decisions in their own right.
-    taken_at = (doc["report_date"] or "").strip()
-    if not doc["member_id"] or not taken_at:
+    # Without knowing who the report belongs to there is nothing to import into.
+    # Individual rows can carry their own raw_taken_at (e.g. multi-date pasted
+    # tables), falling back to the document's report_date.
+    doc_taken_at = _normalize_iso_date(doc["report_date"])
+    if not doc["member_id"]:
         return out
 
     member_id = doc["member_id"]
     types = {t["id"]: t for t in _test_types(conn)}
     member = conn.execute("SELECT * FROM members WHERE id = ?", (member_id,)).fetchone()
     m_sex = member["sex"] if member else None
-    m_age = age_at(member["dob"], taken_at) if member else None
 
     def hold(item_id, reason):
         conn.execute(
@@ -189,10 +206,18 @@ def auto_import_items(conn, doc_id: int) -> dict:
     taken_here = {}
 
     for it in pending:
+        item_date = _normalize_iso_date(it["raw_taken_at"]) if "raw_taken_at" in it.keys() else None
+        item_date = item_date or doc_taken_at
+        if not item_date:
+            hold(it["id"], "No valid date found — set a date to import")
+            continue
+
         tt = types.get(it["test_type_id"]) if it["test_type_id"] else None
         if not tt:
             hold(it["id"], "New or unrecognised test — confirm what it should be filed under")
             continue
+
+        m_age = age_at(member["dob"], item_date) if member else None
 
         qualitative = it["raw_value"] is None and it["raw_value_text"] is not None
         canonical, text, qualifier, flag = None, None, None, None
@@ -229,10 +254,11 @@ def auto_import_items(conn, doc_id: int) -> dict:
         existing = conn.execute(
             """SELECT value_canonical, value_text FROM results
                WHERE member_id = ? AND test_type_id = ? AND taken_at = ?""",
-            (member_id, it["test_type_id"], taken_at),
+            (member_id, it["test_type_id"], item_date),
         ).fetchall()
+        dedup_key = (it["test_type_id"], item_date)
         prior = [(e["value_canonical"], e["value_text"]) for e in existing]
-        prior += taken_here.get(it["test_type_id"], [])
+        prior += taken_here.get(dedup_key, [])
 
         if prior:
             if qualitative:
@@ -267,7 +293,7 @@ def auto_import_items(conn, doc_id: int) -> dict:
                 flag, qualifier, note)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)""",
             (
-                member_id, it["test_type_id"], doc_id, taken_at,
+                member_id, it["test_type_id"], doc_id, item_date,
                 it["raw_value"], it["raw_unit"] or "", canonical, text,
                 rlow, rhigh, rlow_c_v, rhigh_c_v, flag, qualifier,
             ),
@@ -278,7 +304,7 @@ def auto_import_items(conn, doc_id: int) -> dict:
                WHERE id = ?""",
             (cur.lastrowid, it["id"]),
         )
-        taken_here.setdefault(it["test_type_id"], []).append((canonical, text))
+        taken_here.setdefault(dedup_key, []).append((canonical, text))
         out["imported"] += 1
         out["needs_review"] -= 1
 
@@ -1103,6 +1129,227 @@ async def upload_document(
         conn.close()
 
 
+class PasteImportReq(BaseModel):
+    member_id: int
+    raw_text: str
+    default_date: Optional[str] = None
+
+
+def _refresh_analysis_bg(member_id: int) -> None:
+    conn = get_db()
+    try:
+        _build_member_analysis(conn, member_id)
+        print(f"[paste-import] refreshed health summary for member {member_id}", flush=True)
+    except Exception as e:
+        print(f"[paste-import] summary refresh skipped for member {member_id}: {e}", flush=True)
+    finally:
+        conn.close()
+
+
+@app.post("/api/paste-import")
+def paste_import(req: PasteImportReq, request: Request, background: BackgroundTasks):
+    """Automatically clean, validate, and import raw pasted lab data (including multi-date tables)."""
+    raw = (req.raw_text or "").strip()
+    if not raw:
+        raise HTTPException(400, "Paste some lab data first")
+    if len(raw) > 250_000:
+        raise HTTPException(400, "Pasted text is too large (max 250,000 characters)")
+
+    fallback_date = _normalize_iso_date(req.default_date)
+    if req.default_date and req.default_date.strip() and not fallback_date:
+        raise HTTPException(400, "Fallback date must be YYYY-MM-DD")
+
+    conn = get_db()
+    try:
+        _require_member(conn, request, req.member_id)
+        member = conn.execute("SELECT * FROM members WHERE id = ?", (req.member_id,)).fetchone()
+        if not member:
+            raise HTTPException(404, "Member not found")
+
+        provider, model, key = _ai_config(conn)
+        try:
+            parsed = ai.extract_from_text(provider, model, key, raw)
+        except ai.AIError as e:
+            raise HTTPException(400, str(e))
+        except Exception as e:
+            raise HTTPException(400, f"Couldn't parse pasted data: {e}")
+
+        raw_results = parsed.get("results") or []
+        if not isinstance(raw_results, list) or not raw_results:
+            raise HTTPException(400, "No recognizable lab test results were found in the pasted text.")
+
+        cleaning_notes = parsed.get("cleaning_notes") or []
+        if not isinstance(cleaning_notes, list):
+            cleaning_notes = [str(cleaning_notes)]
+        cleaning_notes = [str(n).strip() for n in cleaning_notes if str(n).strip()]
+
+        types = _test_types(conn)
+        types_by_id = {t["id"]: t for t in types}
+
+        # Normalize dates across all extracted rows and determine the document's summary report_date
+        normalized_rows = []
+        distinct_dates = set()
+        for r in raw_results:
+            if not isinstance(r, dict):
+                continue
+            name = (r.get("test_name") or "").strip()
+            value, parsed_qual = parse_value(r.get("value"))
+            qualifier = r.get("qualifier") or parsed_qual
+            if qualifier not in ("<", ">"):
+                qualifier = None
+            unit = (r.get("unit") or "").strip()
+            value_text = (r.get("value_text") or "").strip() or None
+            if (value is None and value_text is None) or not name:
+                continue
+
+            item_date = _normalize_iso_date(r.get("taken_at")) or fallback_date
+            if item_date:
+                distinct_dates.add(item_date)
+
+            ref_low = to_number(r.get("ref_low"))
+            ref_high = to_number(r.get("ref_high"))
+            flag = r.get("flag") if r.get("flag") in ("H", "L") else None
+            is_qual = value is None and value_text is not None
+            tt = match_test_type(name, types, is_qualitative=is_qual)
+            canonical = None
+            if tt and not is_qual:
+                canonical = to_canonical(value, unit, tt["canonical_unit"], tt["conversions"])
+            match_ok = tt is not None and (is_qual or canonical is not None)
+
+            normalized_rows.append({
+                "test_name": name,
+                "taken_at": item_date,
+                "value": value,
+                "value_text": value_text,
+                "qualifier": qualifier,
+                "unit": unit,
+                "ref_low": ref_low,
+                "ref_high": ref_high,
+                "flag": flag,
+                "tt_id": tt["id"] if match_ok else None,
+            })
+
+        if not normalized_rows:
+            raise HTTPException(400, "No valid numeric or qualitative lab values remained after cleaning.")
+
+        sorted_dates = sorted(distinct_dates)
+        latest_date = sorted_dates[-1] if sorted_dates else fallback_date
+
+        # Persist raw pasted text as a document for full provenance
+        import hashlib
+        raw_bytes = raw.encode("utf-8")
+        file_hash = hashlib.sha256(raw_bytes).hexdigest()
+        person = sanitize_name(member["name"])
+        member_dir = FILES_DIR / person
+        member_dir.mkdir(parents=True, exist_ok=True)
+        date_tag = latest_date or date.today().isoformat()
+        fname = f"{person}_Pasted_{date_tag}_{uuid.uuid4().hex[:6]}.txt"
+        (member_dir / fname).write_bytes(raw_bytes)
+        stored_name = f"{person}/{fname}"
+
+        lab_name = (parsed.get("lab_name") or "").strip() or "Pasted Data"
+        extraction_meta = {
+            "source": "paste",
+            "report_date": latest_date,
+            "dates_found": sorted_dates,
+            "lab_name": lab_name,
+            "patient_name": parsed.get("patient_name"),
+            "cleaning_notes": cleaning_notes,
+            "provider": provider,
+            "model": model,
+        }
+
+        cur = conn.execute(
+            """INSERT INTO documents (member_id, filename, stored_name, mime, size, report_date, lab_name, status, extraction, file_hash)
+               VALUES (?, ?, ?, 'text/plain', ?, ?, ?, 'needs_review', ?, ?)""",
+            (req.member_id, fname, stored_name, len(raw_bytes), latest_date, lab_name, json.dumps(extraction_meta), file_hash),
+        )
+        doc_id = cur.lastrowid
+
+        for nr in normalized_rows:
+            conn.execute(
+                """INSERT INTO document_items (
+                    document_id, raw_name, raw_taken_at, raw_value, raw_value_text, raw_unit,
+                    raw_qualifier, raw_flag, raw_ref_low, raw_ref_high, page_number, test_type_id, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'needs_review')""",
+                (
+                    doc_id, nr["test_name"], nr["taken_at"], nr["value"], nr["value_text"],
+                    nr["unit"], nr["qualifier"], nr["flag"], nr["ref_low"], nr["ref_high"], nr["tt_id"],
+                ),
+            )
+        conn.commit()
+
+        # Run standard clinical validation, unit conversion, deduplication & auto-import
+        auto = auto_import_items(conn, doc_id)
+        doc_status = recompute_doc_status(conn, doc_id)
+        extraction_meta["auto"] = auto
+        conn.execute(
+            "UPDATE documents SET extraction = ?, status = ? WHERE id = ?",
+            (json.dumps(extraction_meta), doc_status, doc_id),
+        )
+        conn.commit()
+
+        # Gather detailed outcome breakdown for immediate UI feedback
+        saved_items = conn.execute(
+            """SELECT di.*, r.value_canonical, r.flag AS res_flag, r.taken_at AS res_taken_at
+               FROM document_items di
+               LEFT JOIN results r ON r.id = di.result_id
+               WHERE di.document_id = ?
+               ORDER BY COALESCE(di.raw_taken_at, '') DESC, di.id ASC""",
+            (doc_id,),
+        ).fetchall()
+
+        imported_list = []
+        duplicate_list = []
+        review_list = []
+        for si in saved_items:
+            tt = types_by_id.get(si["test_type_id"]) if si["test_type_id"] else None
+            entry = {
+                "id": si["id"],
+                "test_name": si["raw_name"],
+                "matched_name": tt["name"] if tt else None,
+                "taken_at": si["res_taken_at"] or si["raw_taken_at"] or latest_date,
+                "value": si["raw_value"],
+                "value_text": si["raw_value_text"],
+                "qualifier": si["raw_qualifier"],
+                "unit": si["raw_unit"] or "",
+                "value_canonical": si["value_canonical"],
+                "canonical_unit": tt["canonical_unit"] if tt else None,
+                "flag": si["res_flag"] if si["status"] == "imported" else si["raw_flag"],
+                "error_reason": si["error_reason"],
+            }
+            if si["status"] == "imported":
+                imported_list.append(entry)
+            elif si["status"] == "skipped":
+                duplicate_list.append(entry)
+            else:
+                review_list.append(entry)
+
+        if auto.get("imported", 0) > 0:
+            background.add_task(_refresh_analysis_bg, req.member_id)
+
+        return {
+            "document_id": doc_id,
+            "status": doc_status,
+            "member_id": req.member_id,
+            "member_name": member["name"],
+            "dates_found": sorted_dates,
+            "cleaning_notes": cleaning_notes,
+            "name_mismatch": bool(auto.get("name_mismatch")),
+            "counts": {
+                "total": len(saved_items),
+                "imported": len(imported_list),
+                "duplicates": len(duplicate_list),
+                "needs_review": len(review_list),
+            },
+            "imported": imported_list,
+            "duplicates": duplicate_list,
+            "needs_review": review_list,
+        }
+    finally:
+        conn.close()
+
+
 @app.get("/api/documents")
 def list_documents(
     request: Request,
@@ -1566,6 +1813,7 @@ def get_extraction(doc_id: int, request: Request):
             item_list.append({
                 "id": it["id"],
                 "test_name": it["raw_name"],
+                "taken_at": (it["raw_taken_at"] if "raw_taken_at" in it.keys() else None) or doc["report_date"],
                 "value": it["raw_value"],
                 "value_text": it["raw_value_text"],
                 "qualifier": it["raw_qualifier"],
@@ -1635,6 +1883,7 @@ class CommitItem(BaseModel):
     ref_high: Optional[float] = None
     note: Optional[str] = None
     document_item_id: Optional[int] = None
+    taken_at: Optional[str] = None      # optional per-item date override (multi-date paste/imports)
 
 
 class CommitReq(BaseModel):
@@ -1701,9 +1950,6 @@ def commit_results(req: CommitReq, request: Request):
                         f"'{member['name']}'. Check the profile before saving.",
                     )
         m_sex = member["sex"] if member else None
-        # Age at the draw date, not today — a range should reflect who they were
-        # when the blood was taken.
-        m_age = age_at(member["dob"], req.taken_at) if member else None
         skipped = []
         duplicates = []
         prepared = []  # rows that pass validation, ready to insert
@@ -1712,6 +1958,8 @@ def commit_results(req: CommitReq, request: Request):
         skipped_item_ids = {} # item_id -> reason
         
         for it in req.items:
+            item_date = _normalize_iso_date(it.taken_at) or _normalize_iso_date(req.taken_at) or req.taken_at
+            m_age = age_at(member["dob"], item_date) if member else None
             tt = types.get(it.test_type_id)
             if not tt:
                 skipped.append({"reason": "unknown test type"})
@@ -1727,21 +1975,22 @@ def commit_results(req: CommitReq, request: Request):
                 q_flag = it.flag if it.flag in ("H", "L") else None
                 existing = conn.execute(
                     "SELECT value_text FROM results WHERE member_id = ? AND test_type_id = ? AND taken_at = ?",
-                    (req.member_id, it.test_type_id, req.taken_at),
+                    (req.member_id, it.test_type_id, item_date),
                 ).fetchall()
                 is_dup = any((e["value_text"] or "").strip().lower() == text.lower() for e in existing)
                 if not is_dup:
                     # Same within-commit blind spot as the numeric branch below.
                     is_dup = any(
                         p[0].test_type_id == it.test_type_id
+                        and p[7] == item_date
                         and (p[6] or "").strip().lower() == text.lower()
                         for p in prepared
                     )
                 if is_dup:
-                    duplicates.append({"name": tt["name"], "date": req.taken_at, "value": text, "unit": ""})
+                    duplicates.append({"name": tt["name"], "date": item_date, "value": text, "unit": ""})
                     if req.ignore_duplicates:
                         continue
-                prepared.append((it, None, None, None, q_flag, None, text))
+                prepared.append((it, None, None, None, q_flag, None, text, item_date))
                 continue
             if it.value is None:
                 skipped.append({"name": tt["name"], "reason": "no value reported"})
@@ -1778,7 +2027,7 @@ def commit_results(req: CommitReq, request: Request):
             # (canonical) value — i.e. re-importing a report already on file.
             existing = conn.execute(
                 "SELECT value_canonical FROM results WHERE member_id = ? AND test_type_id = ? AND taken_at = ?",
-                (req.member_id, it.test_type_id, req.taken_at),
+                (req.member_id, it.test_type_id, item_date),
             ).fetchall()
             is_dup = any(_same_value(e["value_canonical"], canonical) for e in existing)
             # ...and against rows earlier in *this* commit. The query above only
@@ -1788,18 +2037,20 @@ def commit_results(req: CommitReq, request: Request):
             # both. File-level dedup cannot help here — it is one file.
             if not is_dup:
                 is_dup = any(
-                    p[0].test_type_id == it.test_type_id and _same_value(p[1], canonical)
+                    p[0].test_type_id == it.test_type_id
+                    and p[7] == item_date
+                    and _same_value(p[1], canonical)
                     for p in prepared
                 )
             if is_dup:
                 duplicates.append({
-                    "name": tt["name"], "date": req.taken_at,
+                    "name": tt["name"], "date": item_date,
                     "value": it.value, "unit": it.unit,
                 })
                 if req.ignore_duplicates:
                     continue
 
-            prepared.append((it, canonical, rlow_c, rhigh_c, flag, qualifier, None))
+            prepared.append((it, canonical, rlow_c, rhigh_c, flag, qualifier, None, item_date))
 
         # Block on duplicates unless the caller explicitly forces the save or ignores duplicates. Nothing
         # is written in this case, so the client can safely retry with force=true or ignore_duplicates=true.
@@ -1808,7 +2059,7 @@ def commit_results(req: CommitReq, request: Request):
                     "needs_confirmation": True}
 
         created = 0
-        for it, canonical, rlow_c, rhigh_c, flag, qualifier, text in prepared:
+        for it, canonical, rlow_c, rhigh_c, flag, qualifier, text, item_date in prepared:
             cur = conn.execute(
                 """INSERT INTO results
                    (member_id, test_type_id, document_id, taken_at, value, unit, value_canonical,
@@ -1816,7 +2067,7 @@ def commit_results(req: CommitReq, request: Request):
                     flag, qualifier, note)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
-                    req.member_id, it.test_type_id, req.document_id, req.taken_at,
+                    req.member_id, it.test_type_id, req.document_id, item_date,
                     it.value, it.unit, canonical, text, it.ref_low, it.ref_high,
                     rlow_c, rhigh_c, flag, qualifier, it.note,
                 ),

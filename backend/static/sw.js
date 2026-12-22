@@ -1,9 +1,9 @@
-const CACHE_NAME = "labtracker-v52";
+const CACHE_NAME = "labtracker-v53";
 const ASSETS = [
   "/",
   "/index.html",
-  "/styles.css?v=52",
-  "/app.js?v=68",
+  "/styles.css?v=53",
+  "/app.js?v=69",
   "/icon.svg",
   "/icon-maskable.svg",
   "/favicon.svg?v=1",

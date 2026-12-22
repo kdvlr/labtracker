@@ -90,6 +90,9 @@ def init_db() -> None:
             # human, which is exactly what 0 means.
             conn.execute("ALTER TABLE document_items ADD COLUMN auto_imported INTEGER NOT NULL DEFAULT 0")
             conn.commit()
+        if "raw_taken_at" not in icols:
+            conn.execute("ALTER TABLE document_items ADD COLUMN raw_taken_at TEXT")
+            conn.commit()
         conn.execute("CREATE INDEX IF NOT EXISTS idx_documents_member ON documents(member_id)")
 
         n = conn.execute("SELECT COUNT(*) FROM test_types").fetchone()[0]

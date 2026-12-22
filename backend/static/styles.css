@@ -1942,5 +1942,106 @@ textarea { resize: vertical; }
   border-radius: 50%;
 }
 
+/* ---------- paste raw data import ---------- */
+.paste-raw-textarea {
+  width: 100%;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.5;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--baseline);
+  background: var(--page);
+  color: var(--text-primary);
+  resize: vertical;
+  min-height: 200px;
+}
+.paste-raw-textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+.paste-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  margin-top: 12px;
+}
+.paste-progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+.paste-summary-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.paste-summary-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.paste-summary-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.paste-cleaning-notes {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.paste-cleaning-label {
+  font-weight: 600;
+  color: var(--muted);
+}
+.paste-note-chip {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  padding: 2px 10px;
+  font-size: 12px;
+}
+.paste-table-section {
+  margin-top: 6px;
+}
+.paste-section-title {
+  font-family: var(--sans-display);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin-bottom: 6px;
+}
+.paste-result-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.paste-result-table th,
+.paste-result-table td {
+  border: 1px solid var(--border);
+  padding: 6px 10px;
+  text-align: left;
+}
+.paste-result-table th {
+  background: var(--panel-2);
+  font-weight: 600;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.pill-warn {
+  background: var(--low-soft);
+  color: var(--low);
+}
+
 
 
