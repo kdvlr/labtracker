@@ -829,6 +829,12 @@ def auto_import_doc_items(conn, doc_id: int) -> dict:
     taken_here = {}
 
     for it in pending:
+        # Defense-in-depth: unconfirmed low-confidence AI suggestions carry
+        # "Suggested match: ..." and must remain in needs_review until human commit
+        # or an explicit deterministic / high-confidence match clears error_reason.
+        if (it["error_reason"] or "").startswith("Suggested match:"):
+            continue
+
         item_date = normalize_iso_date(it["raw_taken_at"]) if "raw_taken_at" in it.keys() else None
         item_date = item_date or doc_taken_at
         if not item_date:
@@ -1672,9 +1678,10 @@ def _reconcile_pending_documents(conn, use_ai: bool = True) -> dict:
         neighbors_by_date: dict[str, list[str]] = {}
         for it in all_items:
             dt = normalize_iso_date(it["raw_taken_at"]) or doc_date or ""
+            unconfirmed_sug = (it["error_reason"] or "").startswith("Suggested match:")
             label = (
                 types_by_id[it["test_type_id"]]["name"]
-                if (it["test_type_id"] and it["test_type_id"] in types_by_id)
+                if (it["test_type_id"] and it["test_type_id"] in types_by_id and not unconfirmed_sug)
                 else (it["raw_name"] or "").strip()
             )
             if label:
@@ -1682,6 +1689,7 @@ def _reconcile_pending_documents(conn, use_ai: bool = True) -> dict:
                 if label not in bucket:
                     bucket.append(label)
 
+        low_conf_suggestions: dict[int, tuple[dict, str, Optional[str]]] = {}
         unmatched_for_ai = []
         unmatched_rows = []
         for it in all_items:
@@ -1697,6 +1705,7 @@ def _reconcile_pending_documents(conn, use_ai: bool = True) -> dict:
                 )
 
             is_qual = it["raw_value"] is None and it["raw_value_text"] is not None
+            is_unconfirmed_sug = (it["error_reason"] or "").startswith("Suggested match:")
             tt = call_match_test_type(
                 raw_name,
                 types,
@@ -1708,19 +1717,23 @@ def _reconcile_pending_documents(conn, use_ai: bool = True) -> dict:
             )
             if tt is not None:
                 summary["deterministic_matched"] += 1
-                if it["test_type_id"] != tt["id"]:
+                if it["test_type_id"] != tt["id"] or is_unconfirmed_sug:
                     conn.execute(
-                        "UPDATE document_items SET test_type_id = ? WHERE id = ?",
+                        "UPDATE document_items SET test_type_id = ?, error_reason = NULL WHERE id = ?",
                         (tt["id"], it["id"]),
                     )
             else:
-                # Preserve an existing valid test_type_id if one was already chosen;
-                # otherwise queue for AI catalog matching.
+                # Treat a prior "Suggested match: ..." as an unconfirmed low-confidence
+                # suggestion (NOT a confirmed match): clear test_type_id before
+                # auto_import_doc_items, re-queue for AI matching, and preserve the
+                # suggestion if AI is disabled/skipped.
                 existing_tt = types_by_id.get(it["test_type_id"]) if it["test_type_id"] else None
-                if existing_tt is None:
-                    if it["test_type_id"] is not None:
+                if existing_tt is None or is_unconfirmed_sug:
+                    if is_unconfirmed_sug and existing_tt is not None:
+                        low_conf_suggestions[it["id"]] = (existing_tt, "", it["error_reason"])
+                    if it["test_type_id"] is not None or is_unconfirmed_sug:
                         conn.execute(
-                            "UPDATE document_items SET test_type_id = NULL WHERE id = ?",
+                            "UPDATE document_items SET test_type_id = NULL, error_reason = NULL WHERE id = ?",
                             (it["id"],),
                         )
                     dt = normalize_iso_date(it["raw_taken_at"]) or doc_date or ""
@@ -1736,7 +1749,6 @@ def _reconcile_pending_documents(conn, use_ai: bool = True) -> dict:
                     })
                     unmatched_rows.append((it, is_qual))
 
-        low_conf_suggestions: dict[int, tuple[dict, str]] = {}
         if unmatched_for_ai and ai_mod is not None:
             try:
                 matches = ai_mod.match_unmatched_to_catalog(
@@ -1745,32 +1757,39 @@ def _reconcile_pending_documents(conn, use_ai: bool = True) -> dict:
                 for m in matches:
                     idx = m.get("index")
                     tid = m.get("test_type_id")
-                    if idx is None or tid is None or idx >= len(unmatched_rows):
+                    if idx is None or idx >= len(unmatched_rows):
+                        continue
+                    it_row, is_qual = unmatched_rows[idx]
+                    if tid is None:
+                        low_conf_suggestions.pop(it_row["id"], None)
                         continue
                     cand_tt = types_by_id.get(tid)
                     if not cand_tt:
                         continue
-                    it_row, is_qual = unmatched_rows[idx]
                     if is_qual and (cand_tt.get("canonical_unit") or "").strip() and not _is_urine_test_type(cand_tt):
                         continue
                     if m.get("confidence") == "high":
+                        low_conf_suggestions.pop(it_row["id"], None)
                         conn.execute(
-                            "UPDATE document_items SET test_type_id = ? WHERE id = ?",
+                            "UPDATE document_items SET test_type_id = ?, error_reason = NULL WHERE id = ?",
                             (cand_tt["id"], it_row["id"]),
                         )
                         summary["ai_matched"] += 1
                     else:
-                        low_conf_suggestions[it_row["id"]] = (cand_tt, m.get("reason") or "")
+                        low_conf_suggestions[it_row["id"]] = (cand_tt, m.get("reason") or "", None)
             except Exception as e:
                 print(f"[reconcile] AI catalog fallback skipped for doc {doc_id}: {e}", flush=True)
 
         conn.commit()
         auto = auto_import_doc_items(conn, doc_id)
 
-        for item_id, (cand_tt, reason) in low_conf_suggestions.items():
-            note = f"Suggested match: {cand_tt['name']} — confirm before importing"
-            if reason:
+        for item_id, (cand_tt, reason, preserved_note) in low_conf_suggestions.items():
+            if preserved_note:
+                note = preserved_note
+            elif reason:
                 note = f"Suggested match: {cand_tt['name']} ({reason}) — confirm before importing"
+            else:
+                note = f"Suggested match: {cand_tt['name']} — confirm before importing"
             conn.execute(
                 """UPDATE document_items
                       SET test_type_id = ?, error_reason = ?
