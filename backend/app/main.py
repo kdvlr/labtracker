@@ -16,7 +16,26 @@ from pydantic import BaseModel
 
 from . import access, ai
 from .config import FILES_DIR
-from .db import get_db, init_db, row_to_dict
+from .db import (
+    _is_urine_test_type,
+    _migrate_categories_and_zones,
+    _reconcile_duplicate_test_types,
+    _reconcile_pending_documents,
+    _sync_seed_catalog,
+    auto_import_doc_items,
+    build_catalog_summary,
+    call_match_test_type,
+    detect_panel_contexts,
+    get_db,
+    infer_missing_unit,
+    infer_percent_unit,
+    init_db,
+    normalize_iso_date,
+    recompute_document_status,
+    resolve_ai_config,
+    row_to_dict,
+    same_value,
+)
 from .matching import match_test_type
 from .reference import CATEGORIES, age_at, categorize, resolve_range
 from .units import compute_flag, known_units, parse_value, to_canonical, to_number
@@ -106,251 +125,17 @@ def _require_doc(conn, request: Request, doc_id: int):
 
 def _normalize_iso_date(val: Optional[str]) -> Optional[str]:
     """Validate and normalize a date string to YYYY-MM-DD, or return None."""
-    if not val:
-        return None
-    s = str(val).strip()
-    if not s:
-        return None
-    # Strip trailing time portion if present (e.g. 2025-04-12T08:30:00 or 2025-04-12 08:30)
-    m = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})", s)
-    if m:
-        try:
-            return date(int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
-        except ValueError:
-            return None
-    return None
+    return normalize_iso_date(val)
 
 
 def auto_import_items(conn, doc_id: int) -> dict:
-    """Decide the rows a human would only ever rubber-stamp, and leave the rest.
-
-    Reviewing every row of a 100-row report is not review — past a certain
-    volume the only usable action is "save all", which approves the ambiguous
-    rows along with the obvious ones. That is strictly worse than importing the
-    obvious ones automatically and putting a short, genuinely uncertain list in
-    front of a person.
-
-    A row is taken automatically only when nothing is left to judge:
-      - the extracted name matched a catalog test. match_test_type is already
-        conservative and returns nothing when a name is ambiguous, so a match
-        is a real signal rather than a guess;
-      - the value converts to that test's canonical unit (or the row is
-        qualitative, which by then can only have matched a unit-less test);
-      - no result for the same test and date already holds a different value.
-
-    Everything else stays needs_review, and each of those carries the reason:
-    unmatched names, unconvertible or missing units, and same-date conflicts —
-    which are precisely the rows where a human adds something.
-
-    An exact same-date, same-value match is skipped rather than imported: the
-    report is being re-read, not re-measured. Duplicates default to skipped, as
-    everywhere else in this app.
-
-    Returns counts for the summary the review page shows.
-    """
-    doc = conn.execute(
-        "SELECT member_id, report_date, extraction FROM documents WHERE id = ?", (doc_id,)
-    ).fetchone()
-    out = {"imported": 0, "duplicates": 0, "needs_review": 0}
-    if not doc:
-        return out
-
-    pending = conn.execute(
-        "SELECT * FROM document_items WHERE document_id = ? AND status = 'needs_review'",
-        (doc_id,),
-    ).fetchall()
-    out["needs_review"] = len(pending)
-
-    # Without knowing who the report belongs to there is nothing to import into.
-    # Individual rows can carry their own raw_taken_at (e.g. multi-date pasted
-    # tables), falling back to the document's report_date.
-    doc_taken_at = _normalize_iso_date(doc["report_date"])
-    if not doc["member_id"]:
-        return out
-
-    member_id = doc["member_id"]
-    types = {t["id"]: t for t in _test_types(conn)}
-    member = conn.execute("SELECT * FROM members WHERE id = ?", (member_id,)).fetchone()
-    m_sex = member["sex"] if member else None
-
-    def hold(item_id, reason):
-        conn.execute(
-            "UPDATE document_items SET error_reason = ? WHERE id = ?", (reason, item_id)
-        )
-
-    # A report must belong to the member it is filed under before any of it is
-    # written to their record. This is the single enforcement point: it covers
-    # the upload path AND the legacy /extract endpoint (which has no name check
-    # of its own), so a mismatched report can never be auto-imported into the
-    # wrong profile. The concatenated-substring check this replaces was defeated
-    # by the same family/spouse-name overlap as the upload check —
-    # "dvramanarao" is a substring of "lalithawodvramanarao". match_patient_name
-    # strips the relative ("W/O ...") off first, so it holds.
-    if member:
-        p_name = ""
-        if doc["extraction"]:
-            try:
-                p_name = json.loads(doc["extraction"]).get("patient_name") or ""
-            except Exception:
-                p_name = ""
-        if not match_patient_name(member["name"] or "", p_name):
-            reason = (f"Name mismatch: report says '{p_name or 'unknown'}', "
-                      f"profile is '{member['name']}' — confirm this is theirs or reassign")
-            for it in pending:
-                hold(it["id"], reason)
-            out["name_mismatch"] = True
-            return out
-
-    # Values taken in this pass, so a report listing the same analyte twice does
-    # not import it twice — the saved-results query below cannot see them yet.
-    taken_here = {}
-
-    for it in pending:
-        item_date = _normalize_iso_date(it["raw_taken_at"]) if "raw_taken_at" in it.keys() else None
-        item_date = item_date or doc_taken_at
-        if not item_date:
-            hold(it["id"], "No valid date found — set a date to import")
-            continue
-
-        tt = types.get(it["test_type_id"]) if it["test_type_id"] else None
-        if not tt:
-            hold(it["id"], "New or unrecognised test — confirm what it should be filed under")
-            continue
-
-        m_age = age_at(member["dob"], item_date) if member else None
-
-        qualitative = it["raw_value"] is None and it["raw_value_text"] is not None
-        canonical, text, qualifier, flag = None, None, None, None
-
-        if qualitative:
-            text = (it["raw_value_text"] or "").strip()
-            flag = it["raw_flag"] if it["raw_flag"] in ("H", "L") else None
-        else:
-            if it["raw_value"] is None:
-                hold(it["id"], "No value reported")
-                continue
-            canonical = to_canonical(
-                it["raw_value"], it["raw_unit"], tt["canonical_unit"], tt["conversions"]
-            )
-            if canonical is None:
-                reason = (
-                    f"No unit reported (expected {tt['canonical_unit']}) — set the unit to import"
-                    if not (it["raw_unit"] or "").strip()
-                    else f"Unit '{it['raw_unit']}' can't convert to {tt['canonical_unit'] or 'its unit'}"
-                )
-                hold(it["id"], reason)
-                continue
-            qualifier = it["raw_qualifier"] if it["raw_qualifier"] in ("<", ">") else None
-            rlow_c = (to_canonical(it["raw_ref_low"], it["raw_unit"], tt["canonical_unit"], tt["conversions"])
-                      if it["raw_ref_low"] is not None else None)
-            rhigh_c = (to_canonical(it["raw_ref_high"], it["raw_unit"], tt["canonical_unit"], tt["conversions"])
-                       if it["raw_ref_high"] is not None else None)
-            if rlow_c is not None or rhigh_c is not None:
-                eff_low, eff_high = rlow_c, rhigh_c
-            else:
-                eff_low, eff_high = resolve_range(tt["slug"], tt["ref_low"], tt["ref_high"], m_sex, m_age)
-            flag = compute_flag(canonical, eff_low, eff_high, qualifier)
-
-        existing = conn.execute(
-            """SELECT value_canonical, value_text FROM results
-               WHERE member_id = ? AND test_type_id = ? AND taken_at = ?""",
-            (member_id, it["test_type_id"], item_date),
-        ).fetchall()
-        dedup_key = (it["test_type_id"], item_date)
-        prior = [(e["value_canonical"], e["value_text"]) for e in existing]
-        prior += taken_here.get(dedup_key, [])
-
-        if prior:
-            if qualitative:
-                same = any((pt or "").strip().lower() == text.lower() for _, pt in prior)
-            else:
-                same = any(_same_value(pv, canonical) for pv, _ in prior)
-            if same:
-                conn.execute(
-                    """UPDATE document_items
-                       SET status = 'skipped', error_reason = ?, auto_imported = 1
-                       WHERE id = ?""",
-                    ("Already on file for this date", it["id"]),
-                )
-                out["duplicates"] += 1
-                out["needs_review"] -= 1
-                continue
-            # Same test and date, a different value. Which one is right is a
-            # judgement about the report, so it goes to a person.
-            hold(it["id"], "A different value for this test is already on file for this date")
-            continue
-
-        if not qualitative:
-            rlow, rhigh = it["raw_ref_low"], it["raw_ref_high"]
-            rlow_c_v, rhigh_c_v = rlow_c, rhigh_c
-        else:
-            rlow, rhigh, rlow_c_v, rhigh_c_v = None, None, None, None
-
-        cur = conn.execute(
-            """INSERT INTO results
-               (member_id, test_type_id, document_id, taken_at, value, unit, value_canonical,
-                value_text, ref_low, ref_high, ref_low_canonical, ref_high_canonical,
-                flag, qualifier, note)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)""",
-            (
-                member_id, it["test_type_id"], doc_id, item_date,
-                it["raw_value"], it["raw_unit"] or "", canonical, text,
-                rlow, rhigh, rlow_c_v, rhigh_c_v, flag, qualifier,
-            ),
-        )
-        conn.execute(
-            """UPDATE document_items
-               SET status = 'imported', result_id = ?, error_reason = NULL, auto_imported = 1
-               WHERE id = ?""",
-            (cur.lastrowid, it["id"]),
-        )
-        taken_here.setdefault(dedup_key, []).append((canonical, text))
-        out["imported"] += 1
-        out["needs_review"] -= 1
-
-    if out["imported"] > 0:
-        conn.execute("DELETE FROM member_analyses WHERE member_id = ?", (member_id,))
-    conn.commit()
-    return out
+    """Auto-import unambiguous matched & unit-verified rows and hold the rest for review."""
+    return auto_import_doc_items(conn, doc_id)
 
 
 def recompute_doc_status(conn, doc_id: int) -> str:
-    """Derive a document's status from the outcome of its extracted rows.
-
-    Single source of truth so the commit path and the per-row import path can't
-    drift. Statuses, by how many rows landed where:
-      - some still need review + some imported  -> partially_imported
-      - some still need review, none imported    -> needs_review
-      - none need review, some imported          -> fully_imported
-      - none need review, none imported, but rows exist -> the user skipped
-        them all: that's 'reviewed', not 'failed'. 'failed' is reserved for a
-        document with no usable rows at all (extraction genuinely produced
-        nothing), so a red error state never appears for a deliberate choice.
-    """
-    counts = conn.execute(
-        """SELECT
-             COUNT(*) AS total,
-             SUM(status = 'needs_review') AS needs_review,
-             SUM(status = 'imported')     AS imported,
-             SUM(status = 'skipped')      AS skipped
-           FROM document_items WHERE document_id = ?""",
-        (doc_id,),
-    ).fetchone()
-    total = counts["total"] or 0
-    needs_review = counts["needs_review"] or 0
-    imported = counts["imported"] or 0
-    skipped = counts["skipped"] or 0
-
-    if needs_review > 0:
-        status = "partially_imported" if imported > 0 else "needs_review"
-    elif imported > 0:
-        status = "fully_imported"
-    elif skipped > 0:
-        status = "reviewed"          # nothing wrong — the user chose to skip
-    else:
-        status = "failed"            # no usable rows at all
-    conn.execute("UPDATE documents SET status = ? WHERE id = ?", (status, doc_id))
-    return status
+    """Derive a document's status from the outcome of its extracted rows."""
+    return recompute_document_status(conn, doc_id)
 
 
 # ---------------- helpers ----------------
@@ -361,35 +146,102 @@ def _get_setting(conn, key: str, default=None):
 
 
 def _ai_config(conn, override_provider=None, override_model=None):
-    import os
-    env_gemini_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("LITELLM_API_KEY")
-    env_openai_key = os.environ.get("OPENAI_API_KEY") or os.environ.get("LITELLM_API_KEY")
+    return resolve_ai_config(conn, override_provider, override_model)
 
-    provider = override_provider or _get_setting(conn, "ai_provider")
-    if not provider:
-        if env_gemini_key or os.environ.get("GEMINI_BASE_URL"):
-            provider = "gemini"
-        elif env_openai_key or os.environ.get("OPENAI_BASE_URL"):
-            provider = "openai"
+
+def _match_extracted_rows(
+    rows: list[dict],
+    types: list[dict],
+    *,
+    default_date: Optional[str] = None,
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+    key: Optional[str] = None,
+) -> None:
+    """Run deterministic matching (with trailing-% unit inference and urinalysis panel
+    context) followed by zero-PII batched AI catalog matching on any unmatched rows.
+
+    Mutates each dict in `rows` in-place to populate:
+      - `unit`: cleaned unit (with `"%"` inferred if `test_name` ends in `%` and unit was empty)
+      - `panel_context`: `"urine"` or `None`
+      - `tt`: matched catalog test_type dict for auto-import/review, or `None`
+      - `tt_id`: `tt["id"] if tt else None` (ALWAYS stored even if `to_canonical` fails!)
+      - `low_conf_tt`: `(cand_tt, reason)` tuple for low-confidence AI suggestions
+    """
+    types_by_id = {t["id"]: t for t in types}
+    for r in rows:
+        r["unit"] = infer_percent_unit(r.get("test_name"), r.get("unit"))
+        r["low_conf_tt"] = None
+
+    panel_contexts = detect_panel_contexts(rows)
+    for i, r in enumerate(rows):
+        ctx = panel_contexts[i]
+        r["panel_context"] = ctx
+        tt = call_match_test_type(
+            r["test_name"],
+            types,
+            is_qualitative=r["is_qual"],
+            raw_unit=r["unit"],
+            raw_ref_low=r.get("ref_low"),
+            raw_ref_high=r.get("ref_high"),
+            panel_context=ctx,
+        )
+        r["tt"] = tt
+        r["tt_id"] = tt["id"] if tt else None
+
+    unmatched_indices = [i for i, r in enumerate(rows) if r["tt"] is None]
+    if not unmatched_indices or not key:
+        return
+
+    # Build zero-PII same-date neighbor test names
+    neighbors_by_date: dict[str, list[str]] = {}
+    for r in rows:
+        dt = r.get("taken_at") or default_date or ""
+        label = r["tt"]["name"] if r.get("tt") else r["test_name"]
+        if label:
+            bucket = neighbors_by_date.setdefault(dt, [])
+            if label not in bucket:
+                bucket.append(label)
+
+    unmatched_payload = []
+    for idx in unmatched_indices:
+        r = rows[idx]
+        dt = r.get("taken_at") or default_date or ""
+        same_day = [n for n in neighbors_by_date.get(dt, []) if n != r["test_name"]][:20]
+        unmatched_payload.append({
+            "index": idx,
+            "test_name": r["test_name"],
+            "unit": r["unit"],
+            "ref_low": r.get("ref_low"),
+            "ref_high": r.get("ref_high"),
+            "same_date_neighbors": same_day,
+        })
+
+    try:
+        catalog_summary = build_catalog_summary(types)
+        suggestions = ai.match_unmatched_to_catalog(
+            provider, model, key, unmatched_payload, catalog_summary
+        )
+    except Exception as e:
+        print(f"[catalog-match] AI fallback skipped: {e}", flush=True)
+        return
+
+    for s in suggestions:
+        idx = s.get("index")
+        tid = s.get("test_type_id")
+        if idx is None or tid is None or not (0 <= idx < len(rows)):
+            continue
+        cand_tt = types_by_id.get(tid)
+        if not cand_tt:
+            continue
+        r = rows[idx]
+        if r["is_qual"] and (cand_tt.get("canonical_unit") or "").strip() and not _is_urine_test_type(cand_tt):
+            continue
+        if s.get("confidence") == "high":
+            r["tt"] = cand_tt
+            r["tt_id"] = cand_tt["id"]
         else:
-            provider = "gemini"
-
-    model = override_model or _get_setting(conn, f"ai_model_{provider}") or os.environ.get(f"{provider.upper()}_MODEL") or None
-    # Environment API key takes precedence if set, otherwise DB key
-    key = os.environ.get(f"{provider.upper()}_API_KEY") or _get_setting(conn, f"ai_key_{provider}") or os.environ.get("LITELLM_API_KEY")
-
-    # Auto-fallback if the chosen provider has no key but another one does
-    if not key and not override_provider:
-        for p in ("gemini", "openai", "anthropic"):
-            if p == provider:
-                continue
-            k = os.environ.get(f"{p.upper()}_API_KEY") or _get_setting(conn, f"ai_key_{p}")
-            if k:
-                provider = p
-                model = _get_setting(conn, f"ai_model_{p}") or os.environ.get(f"{p.upper()}_MODEL") or None
-                key = k
-                break
-    return provider, model, key
+            r["low_conf_tt"] = (cand_tt, s.get("reason") or "")
 
 
 
@@ -605,7 +457,13 @@ def create_test_type(t: NewTestType):
     conn = get_db()
     try:
         # Reuse an existing type if the name already matches one (avoid dupes).
-        existing = match_test_type(name, _test_types(conn))
+        existing = call_match_test_type(
+            name,
+            _test_types(conn),
+            raw_unit=(t.canonical_unit or "").strip(),
+            raw_ref_low=t.ref_low,
+            raw_ref_high=t.ref_high,
+        )
         if existing:
             return existing
         base = _slugify(name)
@@ -1197,7 +1055,7 @@ def paste_import(req: PasteImportReq, request: Request, background: BackgroundTa
             qualifier = r.get("qualifier") or parsed_qual
             if qualifier not in ("<", ">"):
                 qualifier = None
-            unit = (r.get("unit") or "").strip()
+            unit = infer_percent_unit(name, r.get("unit"))
             value_text = (r.get("value_text") or "").strip() or None
             if (value is None and value_text is None) or not name:
                 continue
@@ -1210,11 +1068,6 @@ def paste_import(req: PasteImportReq, request: Request, background: BackgroundTa
             ref_high = to_number(r.get("ref_high"))
             flag = r.get("flag") if r.get("flag") in ("H", "L") else None
             is_qual = value is None and value_text is not None
-            tt = match_test_type(name, types, is_qualitative=is_qual)
-            canonical = None
-            if tt and not is_qual:
-                canonical = to_canonical(value, unit, tt["canonical_unit"], tt["conversions"])
-            match_ok = tt is not None and (is_qual or canonical is not None)
 
             normalized_rows.append({
                 "test_name": name,
@@ -1226,7 +1079,9 @@ def paste_import(req: PasteImportReq, request: Request, background: BackgroundTa
                 "ref_low": ref_low,
                 "ref_high": ref_high,
                 "flag": flag,
-                "tt_id": tt["id"] if match_ok else None,
+                "is_qual": is_qual,
+                "tt_id": None,
+                "low_conf_tt": None,
             })
 
         if not normalized_rows:
@@ -1234,6 +1089,15 @@ def paste_import(req: PasteImportReq, request: Request, background: BackgroundTa
 
         sorted_dates = sorted(distinct_dates)
         latest_date = sorted_dates[-1] if sorted_dates else fallback_date
+
+        _match_extracted_rows(
+            normalized_rows,
+            types,
+            default_date=latest_date,
+            provider=provider,
+            model=model,
+            key=key,
+        )
 
         # Persist raw pasted text as a document for full provenance
         import hashlib
@@ -1266,8 +1130,9 @@ def paste_import(req: PasteImportReq, request: Request, background: BackgroundTa
         )
         doc_id = cur.lastrowid
 
+        inserted_item_ids = []
         for nr in normalized_rows:
-            conn.execute(
+            icur = conn.execute(
                 """INSERT INTO document_items (
                     document_id, raw_name, raw_taken_at, raw_value, raw_value_text, raw_unit,
                     raw_qualifier, raw_flag, raw_ref_low, raw_ref_high, page_number, test_type_id, status
@@ -1277,10 +1142,26 @@ def paste_import(req: PasteImportReq, request: Request, background: BackgroundTa
                     nr["unit"], nr["qualifier"], nr["flag"], nr["ref_low"], nr["ref_high"], nr["tt_id"],
                 ),
             )
+            inserted_item_ids.append(icur.lastrowid)
         conn.commit()
 
         # Run standard clinical validation, unit conversion, deduplication & auto-import
         auto = auto_import_items(conn, doc_id)
+
+        # Pre-populate any low-confidence AI catalog suggestions on rows still needing review
+        for item_id, nr in zip(inserted_item_ids, normalized_rows):
+            if nr.get("low_conf_tt"):
+                cand_tt, reason = nr["low_conf_tt"]
+                note = f"Suggested match: {cand_tt['name']} — confirm before importing"
+                if reason:
+                    note = f"Suggested match: {cand_tt['name']} ({reason}) — confirm before importing"
+                conn.execute(
+                    """UPDATE document_items
+                          SET test_type_id = ?, error_reason = ?
+                        WHERE id = ? AND status = 'needs_review'""",
+                    (cand_tt["id"], note, item_id),
+                )
+
         doc_status = recompute_doc_status(conn, doc_id)
         extraction_meta["auto"] = auto
         conn.execute(
@@ -1307,6 +1188,7 @@ def paste_import(req: PasteImportReq, request: Request, background: BackgroundTa
             entry = {
                 "id": si["id"],
                 "test_name": si["raw_name"],
+                "matched_test_type_id": tt["id"] if tt else None,
                 "matched_name": tt["name"] if tt else None,
                 "taken_at": si["res_taken_at"] or si["raw_taken_at"] or latest_date,
                 "value": si["raw_value"],
@@ -1425,6 +1307,28 @@ def list_documents(
             
         rows = conn.execute(query, params).fetchall()
         return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+@app.post("/api/documents/reconcile-pending")
+def reconcile_pending_documents_endpoint(request: Request):
+    """Unlocked admin endpoint: syncs seed catalog, reconciles duplicate test_types,
+    re-runs deterministic + zero-PII AI matching and auto_import_items across all
+    pending `needs_review` documents, and returns summary counts."""
+    conn = get_db()
+    try:
+        _require_unlocked(conn, request)
+        sync_stats = _sync_seed_catalog(conn)
+        _migrate_categories_and_zones(conn)
+        merge_stats = _reconcile_duplicate_test_types(conn)
+        pending_stats = _reconcile_pending_documents(conn, use_ai=True)
+        return {
+            "ok": True,
+            "catalog_synced": sync_stats,
+            "test_types_reconciled": merge_stats,
+            **pending_stats,
+        }
     finally:
         conn.close()
 
@@ -1664,44 +1568,85 @@ def _run_extraction(conn, doc_id: int, row, provider_override=None, model_overri
         raise HTTPException(400, str(e))
 
     types = _test_types(conn)
-    items = []
+    types_by_id = {t["id"]: t for t in types}
+    report_date = parsed.get("report_date")
+
+    extracted_rows = []
     for r in parsed.get("results", []):
-        name = r.get("test_name")
+        if not isinstance(r, dict):
+            continue
+        name = (r.get("test_name") or "").strip()
         value, parsed_qual = parse_value(r.get("value"))
         qualifier = r.get("qualifier") or parsed_qual
         if qualifier not in ("<", ">"):
             qualifier = None
-        unit = (r.get("unit") or "").strip()
+        unit = infer_percent_unit(name, r.get("unit"))
         value_text = (r.get("value_text") or "").strip() or None
         is_qual = value is None and value_text is not None
-        if (value is None and value_text is None) or not name or not str(name).strip():
+        if (value is None and value_text is None) or not name:
             continue
         ref_low = to_number(r.get("ref_low"))
         ref_high = to_number(r.get("ref_high"))
-        tt = match_test_type(name, types, is_qualitative=is_qual)
+        page_num = r.get("page_number")
+        try:
+            page_num = int(float(page_num)) if page_num is not None else 1
+        except (TypeError, ValueError):
+            page_num = 1
+
+        extracted_rows.append({
+            "test_name": name,
+            "taken_at": _normalize_iso_date(report_date),
+            "value": value,
+            "value_text": value_text,
+            "qualifier": qualifier,
+            "unit": unit,
+            "ref_low": ref_low,
+            "ref_high": ref_high,
+            "flag": r.get("flag"),
+            "page_number": page_num,
+            "is_qual": is_qual,
+            "tt": None,
+            "tt_id": None,
+            "low_conf_tt": None,
+        })
+
+    _match_extracted_rows(
+        extracted_rows,
+        types,
+        default_date=_normalize_iso_date(report_date),
+        provider=provider,
+        model=model,
+        key=key,
+    )
+
+    items = []
+    for er in extracted_rows:
+        tt = er.get("tt") or (er["low_conf_tt"][0] if er.get("low_conf_tt") else None)
         canonical = None
-        if tt and not is_qual:
-            canonical = to_canonical(value, unit, tt["canonical_unit"], tt["conversions"])
-        match_ok = tt is not None and (is_qual or canonical is not None)
+        if tt and not er["is_qual"]:
+            eff_u = er["unit"] or infer_missing_unit(
+                er["test_name"], er["value"], er["unit"], er["ref_low"], er["ref_high"], tt
+            )
+            canonical = to_canonical(er["value"], eff_u, tt["canonical_unit"], tt["conversions"])
+        unit_ok = tt is not None and (er["is_qual"] or canonical is not None)
         items.append(
             {
-                "test_name": name,
-                "value": value,
-                "value_text": value_text,
-                "qualifier": qualifier,
-                "unit": unit,
-                "ref_low": ref_low,
-                "ref_high": ref_high,
-                "flag": r.get("flag"),
-                "matched_test_type_id": tt["id"] if match_ok else None,
-                "matched_name": tt["name"] if match_ok else None,
-                "canonical_unit": tt["canonical_unit"] if match_ok else None,
-                "value_canonical": canonical if match_ok else None,
-                "unit_known": match_ok,
+                "test_name": er["test_name"],
+                "value": er["value"],
+                "value_text": er["value_text"],
+                "qualifier": er["qualifier"],
+                "unit": er["unit"],
+                "ref_low": er["ref_low"],
+                "ref_high": er["ref_high"],
+                "flag": er["flag"],
+                "matched_test_type_id": tt["id"] if tt else None,
+                "matched_name": tt["name"] if tt else None,
+                "canonical_unit": tt["canonical_unit"] if tt else None,
+                "value_canonical": canonical if unit_ok else None,
+                "unit_known": unit_ok,
             }
         )
 
-    report_date = parsed.get("report_date")
     response = {
         "document_id": doc_id,
         "report_date": report_date,
@@ -1711,46 +1656,24 @@ def _run_extraction(conn, doc_id: int, row, provider_override=None, model_overri
         "model": model,
         "items": items,
     }
-    
-    # Clear existing items and update documents status
+
+    # Clear existing items and populate document_items table
     conn.execute("DELETE FROM document_items WHERE document_id = ?", (doc_id,))
-    
-    # Populate document_items table
-    for r in parsed.get("results", []):
-        name = r.get("test_name")
-        value, parsed_qual = parse_value(r.get("value"))
-        qualifier = r.get("qualifier") or parsed_qual
-        if qualifier not in ("<", ">"):
-            qualifier = None
-        unit = (r.get("unit") or "").strip()
-        value_text = (r.get("value_text") or "").strip() or None
-        if (value is None and value_text is None) or not name or not str(name).strip():
-            continue
-        ref_low = to_number(r.get("ref_low"))
-        ref_high = to_number(r.get("ref_high"))
-        page_num = r.get("page_number")
-        try:
-            page_num = int(float(page_num)) if page_num is not None else 1
-        except ValueError:
-            page_num = 1
-            
-        tt = match_test_type(name, types,
-                             is_qualitative=(value is None and value_text is not None))
-        canonical = None
-        if tt and value is not None:
-            canonical = to_canonical(value, unit, tt["canonical_unit"], tt["conversions"])
-        match_ok = tt is not None and (value is None or canonical is not None)
-        
-        conn.execute(
+
+    inserted_ids = []
+    for er in extracted_rows:
+        icur = conn.execute(
             """INSERT INTO document_items (
                 document_id, raw_name, raw_value, raw_value_text, raw_unit, raw_qualifier, raw_flag,
                 raw_ref_low, raw_ref_high, page_number, test_type_id, status
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'needs_review')""",
             (
-                doc_id, name, value, value_text, unit, qualifier, r.get("flag"),
-                ref_low, ref_high, page_num, tt["id"] if match_ok else None
-            )
+                doc_id, er["test_name"], er["value"], er["value_text"], er["unit"],
+                er["qualifier"], er["flag"], er["ref_low"], er["ref_high"],
+                er["page_number"], er["tt_id"],
+            ),
         )
+        inserted_ids.append(icur.lastrowid)
 
     conn.execute(
         """UPDATE documents SET status = 'needs_review',
@@ -1762,9 +1685,25 @@ def _run_extraction(conn, doc_id: int, row, provider_override=None, model_overri
     conn.commit()
 
     auto = auto_import_items(conn, doc_id)
+
+    for item_id, er in zip(inserted_ids, extracted_rows):
+        if er.get("low_conf_tt"):
+            cand_tt, reason = er["low_conf_tt"]
+            note = f"Suggested match: {cand_tt['name']} — confirm before importing"
+            if reason:
+                note = f"Suggested match: {cand_tt['name']} ({reason}) — confirm before importing"
+            conn.execute(
+                """UPDATE document_items
+                      SET test_type_id = ?, error_reason = ?
+                    WHERE id = ? AND status = 'needs_review'""",
+                (cand_tt["id"], note, item_id),
+            )
+
     response["auto"] = auto
-    conn.execute("UPDATE documents SET extraction = ?, status = ? WHERE id = ?",
-                 (json.dumps(response), recompute_doc_status(conn, doc_id), doc_id))
+    conn.execute(
+        "UPDATE documents SET extraction = ?, status = ? WHERE id = ?",
+        (json.dumps(response), recompute_doc_status(conn, doc_id), doc_id),
+    )
     conn.commit()
     return response
 
@@ -1822,9 +1761,9 @@ def get_extraction(doc_id: int, request: Request):
                 "ref_high": it["raw_ref_high"],
                 "flag": it["raw_flag"],
                 "page_number": it["page_number"],
-                "matched_test_type_id": it["test_type_id"] if match_ok else None,
-                "matched_name": tt["name"] if match_ok else None,
-                "canonical_unit": tt["canonical_unit"] if match_ok else None,
+                "matched_test_type_id": tt["id"] if tt else None,
+                "matched_name": tt["name"] if tt else None,
+                "canonical_unit": tt["canonical_unit"] if tt else None,
                 "value_canonical": canonical if match_ok else None,
                 "unit_known": match_ok,
                 "status": it["status"],
@@ -1900,9 +1839,7 @@ class CommitReq(BaseModel):
 def _same_value(a: Optional[float], b: Optional[float]) -> bool:
     """Two canonical values count as the same reading if they're equal within a
     tiny relative tolerance (guards against float round-trips)."""
-    if a is None or b is None:
-        return a is b
-    return abs(a - b) <= 1e-6 * max(1.0, abs(a), abs(b))
+    return same_value(a, b)
 
 
 @app.post("/api/results/commit")
