@@ -10,7 +10,10 @@ import json
 import os
 from typing import Optional
 
-import httpx
+try:
+    import httpx
+except ImportError:  # pragma: no cover - allows offline prompt/mock testing without httpx
+    httpx = None
 
 EXTRACTION_SYSTEM = """You extract structured lab test results from a medical lab report.
 Return ONLY valid JSON, no prose, matching this schema:
@@ -41,7 +44,14 @@ numeric result, set "value_text" to null.
 If a result is printed as a detection/reporting limit rather than a measurement
 (e.g. "<0.01", ">1000"), put the bare number in "value" and the comparator in
 "qualifier" — never drop the comparator, it changes what the result means.
-Always report the unit exactly as printed; only use null if no unit is shown.
+Always report the unit exactly as printed; if a test name ends in "%" (e.g.
+"Neutrophils %", "Immature Granulocytes %") and no separate unit is printed, set
+"unit" to "%"; otherwise only use null if no unit is shown.
+Inside a Urinalysis / Urine section, generic analyte names (Glucose, Protein,
+Bilirubin, Blood, Ketones, WBC, White Blood Cells, RBC, Red Blood Cells,
+Epithelial Cells, Casts) MUST include the "Urine " prefix (e.g. "Urine Glucose",
+"Urine WBC", "Urine RBC", "Urine Epithelial Cells", "Urine Casts") if not already
+prefixed with "Urine" or "Urinary" so they never collide with serum/blood tests.
 Always report the 1-indexed page number of the PDF/image where you found the result in the "page_number" field. If page number is unknown or not applicable, default to 1."""
 
 PASTE_EXTRACTION_SYSTEM = """You clean, validate, and extract structured lab test results from raw pasted text.
@@ -77,8 +87,38 @@ Rules:
 5. DETECTION LIMITS: For "<0.01", ">90", "<=5", put the bare number in "value" and "<" or ">" in "qualifier".
 6. REFERENCE RANGES: Split "70-99" or "70 - 99" into ref_low: 70, ref_high: 99. For "<200" or "<=200", set ref_low: null, ref_high: 200. For ">40" or ">=40", set ref_low: 40, ref_high: null.
 7. SKIP EMPTY/NON-RESULT ROWS: Skip blank cells, "--", "N/A", "Pending", "TNP", "See note", section headers, and commentary without an actual lab value.
-8. UNITS: Preserve the exact unit printed for each biomarker (including when a unit is printed once in the row label or column header and applies to all date columns for that biomarker).
-9. CLEANING NOTES: Include 1-4 brief notes summarizing what was cleaned (e.g., "Unpivoted 3 date columns", "Removed portal labels and empty cells", "Normalized dates to YYYY-MM-DD")."""
+8. UNITS: Preserve the exact unit printed for each biomarker (including when a unit is printed once in the row label or column header and applies to all date columns for that biomarker). If a test name ends in "%" (e.g. "Neutrophils %", "Immature Granulocytes %") and no separate unit is printed, set "unit" to "%".
+9. URINALYSIS / URINE SECTION: Inside a Urinalysis or Urine section, generic analyte names (Glucose, Protein, Bilirubin, Blood, Ketones, WBC, White Blood Cells, RBC, Red Blood Cells, Epithelial Cells, Casts) MUST include the "Urine " prefix (e.g. "Urine Glucose", "Urine WBC", "Urine RBC", "Urine Epithelial Cells", "Urine Casts") if not already prefixed with "Urine" or "Urinary" so they never collide with serum/blood tests.
+10. CLEANING NOTES: Include 1-4 brief notes summarizing what was cleaned (e.g., "Unpivoted 3 date columns", "Removed portal labels and empty cells", "Normalized dates to YYYY-MM-DD")."""
+
+CATALOG_MATCH_SYSTEM = """You are a clinical laboratory terminologist matching unrecognized lab report rows to a canonical biomarker catalog.
+You are given:
+1. "unmatched_items": a list of `{index, test_name, unit, ref_low, ref_high, same_date_neighbors}` (zero patient data).
+2. "catalog": a compact list of existing biomarkers `[{id, name, category, canonical_unit, ref_low, ref_high}]`.
+
+Return ONLY valid JSON, no prose, no markdown fences, matching this schema:
+{
+  "matches": [
+    {
+      "index": 0,
+      "test_type_id": 42,
+      "confidence": "high",
+      "reason": "Brief clinical & unit/range justification"
+    }
+  ]
+}
+
+Strict matching rules:
+1. Return "confidence": "high" ONLY when clinical identity AND unit/reference-range scale compatibility are completely unambiguous:
+   - Example: `test_name: "risk"` with `unit: "ratio"`, `ref_low: 0, ref_high: 5` alongside `Total Cholesterol` and `HDL` in `same_date_neighbors` -> match to `TC/HDL Ratio` (`confidence: "high"`).
+   - Example: `test_name: "egfrnew"` or `"eGFR (2021 CKD-epi)"` with `unit: "mL/min/1.73"`, `ref_low: 60` -> match to `eGFR` (`confidence: "high"`).
+2. Return "confidence": "low" with the best `test_type_id` when clinical identity is likely but unit/scale is missing or ambiguous and should be confirmed by a human.
+3. Return `"test_type_id": null, "confidence": "low"` when the row is a genuinely distinct/novel biomarker not present in `catalog`.
+4. NEVER conflate distinct analytes:
+   - Never map `%` percentage differentials to `#`/Absolute count biomarkers or vice versa.
+   - Never map Urine dipstick/microscopy analytes to serum/blood biomarkers or vice versa.
+   - Never map VLDL or Non-HDL to LDL/HDL, Direct Bilirubin to Total Bilirubin, Free T4 to Total T4, or TIBC to Iron.
+5. Emit exactly one entry in `"matches"` per input item, preserving its `"index"`."""
 
 QA_SYSTEM = """You are a careful assistant helping someone understand their (or
 their family's) lab test results over time. You are given structured historical
@@ -222,6 +262,11 @@ class AIError(Exception):
     pass
 
 
+def _require_httpx():
+    if httpx is None:
+        raise AIError("httpx is required for live HTTP AI requests")
+
+
 def _extract_json(text: str) -> dict:
     text = text.strip()
     if text.startswith("```"):
@@ -235,6 +280,29 @@ def _extract_json(text: str) -> dict:
     if start == -1 or end == -1:
         raise AIError(f"No JSON object in model output: {text[:200]}")
     return json.loads(text[start : end + 1])
+
+
+def _extract_json_matches(text: str) -> list:
+    cleaned = (text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.split("```", 2)[1]
+        if cleaned.startswith("json"):
+            cleaned = cleaned[4:]
+        cleaned = cleaned.strip()
+    obj_start = cleaned.find("{")
+    arr_start = cleaned.find("[")
+    if arr_start != -1 and (obj_start == -1 or arr_start < obj_start):
+        arr_end = cleaned.rfind("]")
+        if arr_end != -1:
+            parsed = json.loads(cleaned[arr_start : arr_end + 1])
+            if isinstance(parsed, list):
+                return parsed
+    parsed_obj = _extract_json(cleaned)
+    if isinstance(parsed_obj, dict):
+        for key in ("matches", "results", "items"):
+            if isinstance(parsed_obj.get(key), list):
+                return parsed_obj[key]
+    raise AIError(f"No matches array in model output: {text[:200]}")
 
 
 # ---------- Anthropic ----------
@@ -292,6 +360,7 @@ def _openai_extract(key: str, model: str, data: bytes, mime: str, system_prompt:
             {"role": "user", "content": content},
         ],
     }
+    _require_httpx()
     r = httpx.post(
         f"{_get_openai_base_url()}/chat/completions",
         headers={"Authorization": f"Bearer {key}"},
@@ -311,6 +380,7 @@ def _openai_chat(key: str, model: str, system: str, prompt: str) -> str:
             {"role": "user", "content": prompt},
         ],
     }
+    _require_httpx()
     r = httpx.post(
         f"{_get_openai_base_url()}/chat/completions",
         headers={"Authorization": f"Bearer {key}"},
@@ -325,6 +395,7 @@ def _openai_chat(key: str, model: str, system: str, prompt: str) -> str:
 # ---------- Gemini ----------
 
 def _gemini_post_with_retry(model: str, key: str, body: dict, max_retries: int = 4) -> dict:
+    _require_httpx()
     last_error = None
     for attempt in range(max_retries):
         try:
@@ -437,6 +508,118 @@ def extract_from_text(
     return _extract_json(text)
 
 
+def match_unmatched_to_catalog(
+    provider: str,
+    model: Optional[str],
+    key: Optional[str],
+    unmatched_items: list,
+    catalog_summary: list,
+) -> list[dict]:
+    """Single batched zero-PII AI call mapping unrecognized test rows to catalog entries.
+
+    Sends ONLY `{index, test_name, unit, ref_low, ref_high, same_date_neighbors}`
+    and compact catalog `[{id, name, category, canonical_unit, ref_low, ref_high}]`.
+    Returns `[{"index": int, "test_type_id": int | None, "confidence": "high" | "low", "reason": str}]`.
+    """
+    if not unmatched_items or not catalog_summary:
+        return []
+
+    clean_items = []
+    requested_indices = set()
+    for i, item in enumerate(unmatched_items):
+        if not isinstance(item, dict):
+            continue
+        idx = int(item.get("index", i))
+        requested_indices.add(idx)
+        neighbors = [
+            str(n).strip()
+            for n in (item.get("same_date_neighbors") or [])[:25]
+            if n is not None and str(n).strip()
+        ]
+        clean_items.append({
+            "index": idx,
+            "test_name": str(item.get("test_name") or "").strip(),
+            "unit": str(item.get("unit") or "").strip(),
+            "ref_low": item.get("ref_low"),
+            "ref_high": item.get("ref_high"),
+            "same_date_neighbors": neighbors,
+        })
+
+    if not clean_items:
+        return []
+
+    valid_ids = set()
+    clean_catalog = []
+    for c in catalog_summary:
+        if not isinstance(c, dict) or c.get("id") is None:
+            continue
+        cid = int(c["id"])
+        valid_ids.add(cid)
+        clean_catalog.append({
+            "id": cid,
+            "name": str(c.get("name") or "").strip(),
+            "category": c.get("category"),
+            "canonical_unit": str(c.get("canonical_unit") or "").strip(),
+            "ref_low": c.get("ref_low"),
+            "ref_high": c.get("ref_high"),
+        })
+
+    if not clean_catalog:
+        return []
+
+    provider, model, key = resolve(provider, model, key)
+    payload = {
+        "unmatched_items": clean_items,
+        "catalog": clean_catalog,
+    }
+    user_prompt = (
+        "Match each item in unmatched_items to the single unambiguous biomarker in catalog "
+        "(or null if none matches):\n\n"
+        + json.dumps(payload, ensure_ascii=False)
+    )
+
+    if provider == "anthropic":
+        raw_out = _anthropic_chat(key, model, CATALOG_MATCH_SYSTEM, user_prompt, max_tokens=4000)
+    elif provider == "openai":
+        raw_out = _openai_chat(key, model, CATALOG_MATCH_SYSTEM, user_prompt)
+    else:
+        raw_out = _gemini_chat(key, model, CATALOG_MATCH_SYSTEM, user_prompt)
+
+    raw_matches = _extract_json_matches(raw_out)
+    out = []
+    seen = set()
+    for m in raw_matches:
+        if not isinstance(m, dict) or m.get("index") is None:
+            continue
+        try:
+            idx = int(m["index"])
+        except (TypeError, ValueError):
+            continue
+        if idx not in requested_indices or idx in seen:
+            continue
+        seen.add(idx)
+        raw_tid = m.get("test_type_id")
+        tid = None
+        if raw_tid is not None:
+            try:
+                cand_id = int(raw_tid)
+                if cand_id in valid_ids:
+                    tid = cand_id
+            except (TypeError, ValueError):
+                tid = None
+        conf_raw = str(m.get("confidence") or "").strip().lower()
+        conf = "high" if (tid is not None and conf_raw == "high") else "low"
+        reason = str(m.get("reason") or "").strip()
+        out.append({
+            "index": idx,
+            "test_type_id": tid,
+            "confidence": conf,
+            "reason": reason,
+        })
+    out.sort(key=lambda x: x["index"])
+    return out
+
+
 import time
 
 def chat_with_usage(provider: str, model: Optional[str], key: Optional[str], system: str, prompt: str) -> tuple[str, int, int, int]:
@@ -464,6 +647,7 @@ def chat_with_usage(provider: str, model: Optional[str], key: Optional[str], sys
                 {"role": "user", "content": prompt},
             ],
         }
+        _require_httpx()
         r = httpx.post(
             f"{_get_openai_base_url()}/chat/completions",
             headers={"Authorization": f"Bearer {key}"},
@@ -532,6 +716,7 @@ def extract_with_usage(provider: str, model: Optional[str], key: Optional[str], 
                 {"role": "user", "content": content},
             ],
         }
+        _require_httpx()
         r = httpx.post(
             f"{_get_openai_base_url()}/chat/completions",
             headers={"Authorization": f"Bearer {key}"},
