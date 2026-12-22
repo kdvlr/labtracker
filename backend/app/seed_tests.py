@@ -39,7 +39,8 @@ SEED_TESTS = [
         "ref_high": 99,
         "aliases": [
             "glucose", "fasting glucose", "glucose, fasting",
-            "fasting blood sugar", "fbs", "blood sugar", "blood glucose",
+            "fasting blood sugar", "fasting blood sugar (glucose)",
+            "blood sugar (glucose)", "fbs", "blood sugar", "blood glucose",
         ],
     },
     {
@@ -302,6 +303,7 @@ SEED_TESTS = [
         "ref_high": 10.8,
         "aliases": [
             "wbc", "white blood cell count", "white blood cells", "wbc count",
+            "total wbc count", "total wbc",
             "total leucocyte count", "total leukocyte count", "tlc",
             "leukocytes", "leucocytes",
         ],
@@ -316,7 +318,7 @@ SEED_TESTS = [
         "ref_high": 5.8,
         "aliases": [
             "rbc", "red blood cell count", "red blood cells", "rbc count",
-            "total rbc count", "erythrocytes",
+            "total rbc count", "total rbc", "erythrocytes",
         ],
     },
     {
@@ -415,7 +417,8 @@ SEED_TESTS = [
         "ref_low": 150.0,
         "ref_high": 450.0,
         "aliases": [
-            "platelets", "platelet count", "plt", "thrombocytes",
+            "platelets", "platelet count", "total platelet count",
+            "total platelets", "plt", "thrombocytes",
             "platelet count (plt)", "platelets (plt)",
         ],
     },
@@ -1780,6 +1783,7 @@ SEED_TESTS = [
         "ref_high": 30.0,
         "aliases": [
             "albumin/creatinine ratio", "urine albumin/creatinine ratio",
+            "urinary albumin/creatinine ratio", "uri. albumin/creatinine ratio",
             "microalbumin/creatinine ratio", "uacr", "acr, urine",
         ],
     },

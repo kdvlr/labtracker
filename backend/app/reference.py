@@ -43,7 +43,7 @@ _RAW_RULES = [
         r"platinum", r"tungsten", r"boron",
     ]),
     ("Urine", [
-        r"urine", r"urinary", r"urinalysis", r"urobilinogen", r"epithelial",
+        r"urine", r"urinary", r"uri(?=\s*\.)", r"urinalysis", r"urobilinogen", r"epithelial",
         r"pus\s+cells?", r"specific\s+gravity", r"sp\.\s*gravity",
         r"microalbumin(?:uria)?", r"albumin\s*/\s*creatinine", r"uacr",
         r"leukocyte\s+esterase", r"leucocyte\s+esterase", r"nitrites?",
