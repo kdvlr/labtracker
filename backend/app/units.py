@@ -3,10 +3,52 @@
 Each test type stores a `conversions` map: unit -> {"factor": f, "offset": o},
 where canonical_value = raw_value * f + o. The canonical unit maps to factor 1.
 Unit strings are matched case-insensitively and tolerant of common variants
-(micro sign vs 'u', spacing).
+(micro sign vs 'u', spacing, gm vs g, mcg vs ug, mm/hour vs mm/hr, etc.).
 """
 import re
 from typing import Optional, Tuple
+
+_UNIT_ALIASES = {
+    "mm/hour": "mm/hr",
+    "mm/h": "mm/hr",
+    "mm/hr.": "mm/hr",
+    "mm/1hr": "mm/hr",
+    "mm/1sthr": "mm/hr",
+    "ml/min/1.73": "ml/min/1.73m2",
+    "ml/min/1.73m^2": "ml/min/1.73m2",
+    "ml/min/1.73sqm": "ml/min/1.73m2",
+}
+
+THOUSANDS_UNITS = {
+    "x10^3/ul", "10^3/ul", "x10³/ul", "10³/ul", "x103/ul", "103/ul",
+    "10*3/ul", "x10*3/ul", "10e3/ul", "x10e3/ul",
+    "10^3/cumm", "x10^3/cumm", "103/cumm", "x103/cumm",
+    "10^3/mm3", "x10^3/mm3", "103/mm3", "x103/mm3",
+    "thousands/cumm", "thousand/cumm", "thousand/ul", "thousands/ul",
+    "thousand/mm3", "thousands/mm3",
+    "k/ul", "k/cumm", "k/mm3",
+    "10^9/l", "x10^9/l", "10e9/l",
+}
+
+ABSOLUTE_CELL_UNITS = {
+    "cells/cumm", "cell/cumm", "/cumm", "cumm",
+    "/ul", "cells/ul", "cell/ul",
+    "cells/mm3", "cell/mm3", "/mm3",
+}
+
+RBC_UNITS = {
+    "millions/cumm", "million/cumm", "million/ul", "millions/ul",
+    "million/mm3", "millions/mm3",
+    "x10^6/ul", "10^6/ul", "x106/ul", "106/ul", "10*6/ul", "x10*6/ul",
+    "10e6/ul", "x10e6/ul",
+    "x10^6/cumm", "10^6/cumm", "x106/cumm", "106/cumm",
+    "x10^6/mm3", "10^6/mm3", "x106/mm3", "106/mm3",
+    "m/ul", "m/cumm", "m/mm3",
+    "10^12/l", "x10^12/l", "10e12/l",
+}
+
+HPF_UNITS = {"cells/hpf", "cell/hpf", "/hpf", "hpf", "perhpf", "wbc/hpf", "rbc/hpf"}
+LPF_UNITS = {"casts/lpf", "cast/lpf", "cells/lpf", "/lpf", "lpf", "perlpf"}
 
 
 def _normalize(unit: str) -> str:
@@ -14,8 +56,12 @@ def _normalize(unit: str) -> str:
         return ""
     u = unit.strip().lower()
     u = u.replace("µ", "u").replace("μ", "u")
+    u = u.replace("²", "2").replace("³", "3").replace("⁶", "6")
     u = u.replace(" ", "")
-    return u
+    # Normalize "gm" -> "g" (gm/dL == g/dL, gm/L == g/L) and "mcg" -> "ug"
+    u = re.sub(r"(?<![a-z])gms?(?=/|$)", "g", u)
+    u = re.sub(r"(?<![a-z])mcg(?=/|$)", "ug", u)
+    return _UNIT_ALIASES.get(u, u)
 
 
 _NUM_RE = re.compile(r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
@@ -95,6 +141,8 @@ def to_number(value) -> Optional[float]:
 
 
 def find_conversion(conversions: dict, unit: str) -> Optional[dict]:
+    if not conversions:
+        return None
     target = _normalize(unit)
     for key, spec in conversions.items():
         if _normalize(key) == target:
@@ -108,8 +156,9 @@ def to_canonical(value, unit: str, canonical_unit: str, conversions: dict) -> Op
     Returns None when the value isn't numeric or the unit is unknown for this
     test type, so the caller can surface that row rather than store a number
     whose meaning it had to guess. Notably a *missing* unit is not treated as
-    "already canonical": a bare 5.4 for a mg/dL test is far more likely to be
-    an extraction miss (5.4 mmol/L glucose) than a real 5.4 mg/dL.
+    "already canonical" on a unit-bearing physical test: a bare 5.4 for a mg/dL
+    test is far more likely to be an extraction miss (5.4 mmol/L glucose) than a
+    real 5.4 mg/dL.
     """
     num = to_number(value)
     if num is None:
@@ -124,31 +173,52 @@ def to_canonical(value, unit: str, canonical_unit: str, conversions: dict) -> Op
         return num * factor + offset
 
     # Fallback rules for common lab units, OCR errors, and scaling factors
-    # 1. OCR Typos (MCH: pg/pq)
-    if (nu == "pq" and nc == "pg") or (nu == "pg" and nc == "pq"):
+    # (only reached when the test's explicit conversions map didn't specify one).
+
+    # 1. Dimensionless ratios/indices ("", "ratio", "index")
+    dimensionless = {"", "ratio", "index"}
+    if nc in {"ratio", "index"} and nu in dimensionless:
+        return num
+    if nu in {"ratio", "index"} and nc in dimensionless:
         return num
 
-    # 2. RBC count units (millions/cumm vs 10^6/uL)
-    rbc_units = {"millions/cumm", "million/cumm", "x10^6/ul", "10^6/ul", "x106/ul", "106/ul", "x10^6/cumm"}
-    if nu in rbc_units and nc in rbc_units:
+    # 2. OCR Typos (MCH: pg/pq) & exact 1:1 clinical equivalences
+    if {nu, nc} in (
+        {"pq", "pg"},
+        {"u/l", "iu/l"},
+        {"uiu/ml", "miu/l"},
+        {"ng/ml", "ug/l"},
+        {"pg/ml", "ng/l"},
+        {"mg/l", "ug/ml"},
+        {"meq/l", "mmol/l"},
+    ):
         return num
 
-    # 3. WBC/Platelet count units (Thousands/uL vs cells/cumm)
-    thousands_units = {
-        "x10^3/ul", "10^3/ul", "x10³/ul", "10³/ul", "x103/ul", "103/ul", 
-        "thousands/cumm", "thousand/cumm", "thousand/ul", "thousands/ul"
-    }
-    absolute_units = {"cells/cumm", "cell/cumm", "/cumm", "/ul", "cells/ul", "cell/ul"}
-    if nu in thousands_units and nc in absolute_units:
+    # 3. RBC count units (millions/cumm, M/uL, 10^6/uL, 10^12/L)
+    if nu in RBC_UNITS and nc in RBC_UNITS:
+        return num
+
+    # 4. WBC/Platelet/Absolute count units (10^3/uL, K/uL vs cells/cumm, /uL)
+    if nu in THOUSANDS_UNITS and nc in THOUSANDS_UNITS:
+        return num
+    if nu in ABSOLUTE_CELL_UNITS and nc in ABSOLUTE_CELL_UNITS:
+        return num
+    if nu in THOUSANDS_UNITS and nc in ABSOLUTE_CELL_UNITS:
         return num * 1000.0
-    if nu in absolute_units and nc in thousands_units:
+    if nu in ABSOLUTE_CELL_UNITS and nc in THOUSANDS_UNITS:
         return num / 1000.0
+
+    # 5. Urine microscopy field units
+    if nu in HPF_UNITS and nc in HPF_UNITS:
+        return num
+    if nu in LPF_UNITS and nc in LPF_UNITS:
+        return num
 
     return None
 
 
 def known_units(canonical_unit: str, conversions: dict) -> list:
-    units = list(conversions.keys())
+    units = list((conversions or {}).keys())
     if canonical_unit not in units:
         units.insert(0, canonical_unit)
     return units
