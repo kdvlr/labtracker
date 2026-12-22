@@ -2733,11 +2733,17 @@ function renderPasteImportResult(mount, res, onReset) {
   const c = res.counts || { total: 0, imported: 0, duplicates: 0, needs_review: 0 };
 
   const pills = [
+    res.member_name
+      ? el("span", {
+          class: "pill",
+          style: "background: var(--accent-soft); color: var(--text-primary); border: 1px solid var(--border); text-transform: none; letter-spacing: normal; font-weight: 600;",
+        }, `👤 ${res.member_name}`)
+      : null,
     el("span", { class: "pill " + (c.imported > 0 ? "pill-green" : "pill-grey") }, `✓ ${c.imported} imported`),
     c.duplicates > 0 ? el("span", { class: "pill pill-grey" }, `↷ ${c.duplicates} duplicate${c.duplicates === 1 ? "" : "s"} skipped`) : null,
     c.needs_review > 0 ? el("span", { class: "pill pill-warn" }, `⚠️ ${c.needs_review} need review`) : null,
     res.dates_found?.length
-      ? el("span", { class: "pill pill-grey" }, `📅 ${res.dates_found.length} date${res.dates_found.length === 1 ? "" : "s"}: ${res.dates_found.map(fmtDate).join(", ")}`)
+      ? el("span", { class: "pill pill-grey", style: "text-transform: none; letter-spacing: normal;" }, `📅 ${res.dates_found.length} date${res.dates_found.length === 1 ? "" : "s"}: ${res.dates_found.map(fmtDate).join(", ")}`)
       : null,
   ].filter(Boolean);
 
@@ -2793,7 +2799,11 @@ function renderPasteImportResult(mount, res, onReset) {
     });
 
     summaryCard.append(el("div", { class: "paste-table-section" }, [
-      el("div", { class: "paste-section-title" }, `Imported (${res.imported.length})`),
+      el("div", { class: "paste-section-title" },
+        res.member_name
+          ? `Imported into ${res.member_name}'s profile (${res.imported.length})`
+          : `Imported (${res.imported.length})`
+      ),
       el("div", { class: "md-table-wrap" }, [
         el("table", { class: "md-table paste-result-table" }, [
           el("thead", {}, el("tr", {}, [
@@ -3209,6 +3219,19 @@ function renderReview(mount, doc, memberId, result, main, errorMsg, isLegacy) {
     needsReviewContent.append(head, body, el("div", { style: "margin-top:16px" }, commitBtn));
   }
   
+  // Resolve destination / imported profile names
+  const mid = typeof memberId === "function" ? memberId() : memberId;
+  const member = state.members.find(m => m.id === mid);
+  const memberName = member ? member.name : (result.member_name || doc.member_name || "Unknown Profile");
+  const distinctImportedNames = [...new Set(
+    importedItems
+      .map(it => (it.imported_member_name || "").trim())
+      .filter(Boolean)
+  )];
+  const importedTargetName = distinctImportedNames.length > 0
+    ? distinctImportedNames.join(" & ")
+    : (result.member_name || memberName);
+
   // 2. Imported Results Section
   const importedContent = el("div");
   if (importedItems.length === 0) {
@@ -3216,20 +3239,58 @@ function renderReview(mount, doc, memberId, result, main, errorMsg, isLegacy) {
   } else {
     const list = el("div", { style: "display: flex; flex-direction: column; gap: 8px;" });
     importedItems.forEach(it => {
-      const displayVal = it.value !== null ? String(it.value) : (it.value_text || "");
-      list.append(el("div", { 
-        style: "display: flex; justify-content: space-between; align-items: center; padding: 8px 12px; background: var(--page-tint); border-radius: var(--radius-sm);" 
+      const canonName = it.matched_name || it.test_name;
+      const showRawName = Boolean(
+        it.matched_name && it.test_name && it.matched_name.trim().toLowerCase() !== it.test_name.trim().toLowerCase()
+      );
+      const rowProfile = it.imported_member_name || result.member_name || memberName;
+      let displayVal;
+      if (it.value != null) {
+        const q = it.qualifier || "";
+        const u = it.unit ? ` ${it.unit}` : "";
+        displayVal = `${q}${it.value}${u}`;
+        if (it.value_canonical != null && it.canonical_unit && it.unit && it.unit.toLowerCase() !== it.canonical_unit.toLowerCase()) {
+          displayVal += ` → ${Number(it.value_canonical.toFixed(2))} ${it.canonical_unit}`;
+        }
+      } else {
+        displayVal = it.value_text || "—";
+      }
+      const statusPill = it.flag === "H"
+        ? el("span", { class: "pill pill-H" }, "High")
+        : it.flag === "L"
+          ? el("span", { class: "pill pill-L" }, "Low")
+          : el("span", { class: "pill pill-ok" }, "In range");
+
+      list.append(el("div", {
+        style: "display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 12px; background: var(--page-tint); border-radius: var(--radius-sm);"
       }, [
-        el("span", { style: "font-weight: 600;" }, it.test_name),
-        el("div", {}, [
-          el("span", { style: "margin-right: 8px;" }, `${displayVal} ${it.unit || ""}`),
-          it.flag ? el("span", { class: "pill pill-H" }, it.flag) : el("span", { class: "pill pill-ok" }, "Normal")
+        el("div", { style: "display: flex; align-items: center; gap: 6px; flex-wrap: wrap;" }, [
+          el("span", { style: "font-weight: 600;" }, canonName),
+          showRawName
+            ? el("span", { class: "muted-inline", style: "font-size: 12px; color: var(--muted);" }, `(${it.test_name})`)
+            : null,
+          it.taken_at
+            ? el("span", {
+                class: "pill pill-grey",
+                style: "font-size: 11px; padding: 2px 8px; text-transform: none; letter-spacing: normal;",
+              }, fmtDate(it.taken_at))
+            : null,
+          rowProfile && rowProfile !== "Unknown Profile"
+            ? el("span", {
+                class: "pill",
+                style: "font-size: 11px; padding: 2px 8px; background: var(--accent-soft); color: var(--text-primary); border: 1px solid var(--border); text-transform: none; letter-spacing: normal; font-weight: 600;",
+              }, `👤 ${rowProfile}`)
+            : null,
+        ].filter(Boolean)),
+        el("div", { style: "display: flex; align-items: center; gap: 8px; font-variant-numeric: tabular-nums;" }, [
+          el("span", {}, displayVal),
+          statusPill,
         ])
       ]));
     });
     importedContent.append(list);
   }
-  
+
   // 3. Skipped / Failed Section
   const skippedContent = el("div");
   if (skippedItems.length === 0) {
@@ -3246,9 +3307,13 @@ function renderReview(mount, doc, memberId, result, main, errorMsg, isLegacy) {
     });
     skippedContent.append(list);
   }
-  
+
+  const importedSectionTitle = (importedItems.length > 0 && importedTargetName && importedTargetName !== "Unknown Profile")
+    ? `Successfully imported into ${importedTargetName}'s profile`
+    : "Successfully imported results";
+
   const colNeedsReview = createCollapsible("Items needing review", needsReviewItems.length, needsReviewContent, true);
-  const colImported = createCollapsible("Successfully imported results", importedItems.length, importedContent, false);
+  const colImported = createCollapsible(importedSectionTitle, importedItems.length, importedContent, false);
   const colSkipped = createCollapsible("Skipped or failed items", skippedItems.length, skippedContent, false);
 
   // What the importer already settled, so the page can lead with the short list
@@ -3256,7 +3321,13 @@ function renderReview(mount, doc, memberId, result, main, errorMsg, isLegacy) {
   const auto = result.auto || {};
   const autoDone = (auto.imported || 0) + (auto.duplicates || 0);
   const autoParts = [];
-  if (auto.imported) autoParts.push(`${auto.imported} imported`);
+  if (auto.imported) {
+    autoParts.push(
+      importedTargetName && importedTargetName !== "Unknown Profile"
+        ? `${auto.imported} imported into ${importedTargetName}'s profile`
+        : `${auto.imported} imported`
+    );
+  }
   if (auto.duplicates) autoParts.push(`${auto.duplicates} already on file, skipped`);
 
   const headerKids = [
@@ -3266,10 +3337,14 @@ function renderReview(mount, doc, memberId, result, main, errorMsg, isLegacy) {
   if (autoDone) {
     headerKids.push(el("div", { class: "auto-summary" }, [
       el("span", { class: "auto-summary-check" }, "✓"),
-      el("span", {}, `${autoParts.join(" · ")} automatically — nothing to decide on ${autoDone === 1 ? "that one" : "those"}.`),
+      el("span", {}, `${autoParts.join(" · ")} — nothing to decide on ${autoDone === 1 ? "that one" : "those"}.`),
       el("button", {
         class: "linkish",
-        onclick: () => { colImported.expand(); colImported.scrollIntoView({ behavior: "smooth", block: "start" }); },
+        onclick: () => {
+          const targetCol = importedItems.length ? colImported : colSkipped;
+          targetCol.expand();
+          targetCol.scrollIntoView({ behavior: "smooth", block: "start" });
+        },
       }, "Show them"),
     ]));
   }
@@ -3282,10 +3357,6 @@ function renderReview(mount, doc, memberId, result, main, errorMsg, isLegacy) {
   mount.append(el("div", { class: "card", style: "padding: 16px; margin-bottom: 16px;" }, headerKids));
 
   // Summary Section
-  const mid = typeof memberId === "function" ? memberId() : memberId;
-  const member = state.members.find(m => m.id === mid);
-  const memberName = member ? member.name : "Unknown Profile";
-
   const profileSpan = el("strong", { id: "summary-member-name" }, memberName);
 
   const summaryCard = el("div", { class: "summary-card" }, [
@@ -3801,18 +3872,42 @@ async function renderReviewDoc(main) {
     }
   });
   
+  const mount = el("div");
+  let result = null;
+  let errorMsg = null;
+  let isLegacy = false;
+
   const reassignBtn = el("button", { 
     class: "btn btn-sm btn-primary", 
     style: "margin: 0;",
     onclick: async () => {
       const selectedId = Number(memberSel.value);
       if (selectedId === doc.member_id) return;
-      const res = await api(`/documents/${doc.id}/reassign`, { method: "POST", body: { member_id: selectedId } });
-      const to = state.members.find(m => m.id === selectedId);
-      toast(`Moved ${res.moved} result${res.moved !== 1 ? "s" : ""} to ${to ? to.name : "member"}`);
-      await loadCore();
-      doc.member_id = selectedId;
-      doc.member_name = to ? to.name : "";
+      reassignBtn.disabled = true;
+      try {
+        const res = await api(`/documents/${doc.id}/reassign`, { method: "POST", body: { member_id: selectedId } });
+        const to = state.members.find(m => m.id === selectedId);
+        toast(`Moved ${res.moved} result${res.moved !== 1 ? "s" : ""} to ${to ? to.name : "member"}`);
+        await loadCore();
+        doc.member_id = selectedId;
+        doc.member_name = to ? to.name : "";
+        try {
+          const freshResult = await api(`/documents/${doc.id}/extraction`);
+          result = freshResult;
+          errorMsg = (freshResult && freshResult.error) ? freshResult.error : null;
+          isLegacy = false;
+        } catch (_err) {
+          if (result) {
+            result.member_id = selectedId;
+            result.member_name = to ? to.name : "";
+          }
+        }
+        renderReview(mount, doc, () => Number(memberSel.value), result, main, errorMsg, isLegacy);
+      } catch (err) {
+        toast("Reassign failed: " + (err.message || err));
+      } finally {
+        reassignBtn.disabled = false;
+      }
     }
   }, "Reassign");
   
@@ -3849,13 +3944,8 @@ async function renderReviewDoc(main) {
   ]);
   main.append(actionsPanel);
 
-  const mount = el("div");
   const status = el("div", { style: "margin-bottom:14px" }, [el("span", { class: "spinner" }), " Loading extracted results…"]);
   main.append(status, mount);
-
-  let result = null;
-  let errorMsg = null;
-  let isLegacy = false;
 
   try {
     result = await api(`/documents/${doc.id}/extraction`);
