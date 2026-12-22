@@ -1619,13 +1619,34 @@ def _run_extraction(conn, doc_id: int, row, provider_override=None, model_overri
         key=key,
     )
 
+    m_sex = None
+    if row["member_id"]:
+        mrow = conn.execute("SELECT sex FROM members WHERE id = ?", (row["member_id"],)).fetchone()
+        if mrow:
+            m_sex = mrow["sex"]
+
     items = []
     for er in extracted_rows:
         tt = er.get("tt") or (er["low_conf_tt"][0] if er.get("low_conf_tt") else None)
         canonical = None
         if tt and not er["is_qual"]:
+            sib_units = [
+                r["unit"]
+                for r in extracted_rows
+                if r is not er and r.get("tt_id") == tt["id"] and (r.get("unit") or "").strip()
+            ]
             eff_u = er["unit"] or infer_missing_unit(
-                er["test_name"], er["value"], er["unit"], er["ref_low"], er["ref_high"], tt
+                er["test_name"],
+                er["value"],
+                er["unit"],
+                er["ref_low"],
+                er["ref_high"],
+                tt,
+                m_sex,
+                None,
+                conn=conn,
+                member_id=row["member_id"],
+                sibling_units=sib_units,
             )
             canonical = to_canonical(er["value"], eff_u, tt["canonical_unit"], tt["conversions"])
         unit_ok = tt is not None and (er["is_qual"] or canonical is not None)
@@ -1737,29 +1758,50 @@ def get_extraction(doc_id: int, request: Request):
             raise HTTPException(404, "Not found")
         doc = dict(row)
             
-        items = conn.execute("SELECT * FROM document_items WHERE document_id = ?", (doc_id,)).fetchall()
-        
+        doc_member_name = None
+        if doc.get("member_id"):
+            mrow = conn.execute("SELECT name FROM members WHERE id = ?", (doc["member_id"],)).fetchone()
+            if mrow:
+                doc_member_name = mrow["name"]
+
+        items = conn.execute(
+            """SELECT di.*,
+                      r.member_id AS res_member_id,
+                      r.unit AS res_unit,
+                      r.flag AS res_flag,
+                      r.taken_at AS res_taken_at,
+                      r.value_canonical AS res_value_canonical,
+                      m.name AS imported_member_name
+                 FROM document_items di
+                 LEFT JOIN results r ON r.id = di.result_id
+                 LEFT JOIN members m ON m.id = r.member_id
+                WHERE di.document_id = ?
+                ORDER BY di.id""",
+            (doc_id,),
+        ).fetchall()
+
         # Build items payload
         types = {t["id"]: t for t in _test_types(conn)}
         item_list = []
         for it in items:
             tt = types.get(it["test_type_id"]) if it["test_type_id"] else None
-            canonical = None
-            if tt and it["raw_value"] is not None:
-                canonical = to_canonical(it["raw_value"], it["raw_unit"], tt["canonical_unit"], tt["conversions"])
+            eff_unit = it["res_unit"] if it["res_unit"] else it["raw_unit"]
+            canonical = it["res_value_canonical"]
+            if canonical is None and tt and it["raw_value"] is not None:
+                canonical = to_canonical(it["raw_value"], eff_unit, tt["canonical_unit"], tt["conversions"])
             match_ok = tt is not None and (it["raw_value"] is None or canonical is not None)
-            
+
             item_list.append({
                 "id": it["id"],
                 "test_name": it["raw_name"],
-                "taken_at": (it["raw_taken_at"] if "raw_taken_at" in it.keys() else None) or doc["report_date"],
+                "taken_at": it["res_taken_at"] or (it["raw_taken_at"] if "raw_taken_at" in it.keys() else None) or doc["report_date"],
                 "value": it["raw_value"],
                 "value_text": it["raw_value_text"],
                 "qualifier": it["raw_qualifier"],
-                "unit": it["raw_unit"],
+                "unit": eff_unit,
                 "ref_low": it["raw_ref_low"],
                 "ref_high": it["raw_ref_high"],
-                "flag": it["raw_flag"],
+                "flag": it["res_flag"] or it["raw_flag"],
                 "page_number": it["page_number"],
                 "matched_test_type_id": tt["id"] if tt else None,
                 "matched_name": tt["name"] if tt else None,
@@ -1770,8 +1812,10 @@ def get_extraction(doc_id: int, request: Request):
                 "error_reason": it["error_reason"],
                 "result_id": it["result_id"],
                 "auto_imported": bool(it["auto_imported"]),
+                "imported_member_id": it["res_member_id"],
+                "imported_member_name": it["imported_member_name"],
             })
-            
+
         # Try to parse provider, model, and error from extraction fallback
         provider = None
         model = None
@@ -1784,7 +1828,7 @@ def get_extraction(doc_id: int, request: Request):
                 error = ext_payload.get("error")
             except Exception:
                 pass
-                
+
         # Counts for the "handled automatically" summary, so the page can lead
         # with what still needs a person rather than the full list.
         auto_summary = {
@@ -1795,6 +1839,8 @@ def get_extraction(doc_id: int, request: Request):
 
         return {
             "document_id": doc_id,
+            "member_id": doc["member_id"],
+            "member_name": doc_member_name,
             "auto": auto_summary,
             "report_date": doc["report_date"],
             "lab_name": doc["lab_name"],

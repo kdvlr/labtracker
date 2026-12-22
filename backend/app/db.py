@@ -721,6 +721,191 @@ def _ref_closely_matches_canonical(
     return True
 
 
+def _median(vals: list[float]) -> Optional[float]:
+    if not vals:
+        return None
+    s = sorted(vals)
+    mid = len(s) // 2
+    if len(s) % 2 == 1:
+        return float(s[mid])
+    return 0.5 * (float(s[mid - 1]) + float(s[mid]))
+
+
+def _unanimous_convertible_unit(
+    units: list[str],
+    tt: dict,
+    *,
+    require_all_convertible: bool = False,
+) -> str:
+    """Return the first convertible unit if all convertible units in `units` share
+    the exact same linear scale and offset into `tt['canonical_unit']` (within 1e-6).
+
+    When `require_all_convertible=True` (used for historical `results.unit`), any
+    non-empty unit that fails `to_canonical` disqualifies unanimity.
+    """
+    from .units import to_canonical
+
+    cu = (tt.get("canonical_unit") or "").strip()
+    if not cu:
+        return ""
+    convs = tt.get("conversions") or {}
+    if isinstance(convs, str):
+        try:
+            convs = json.loads(convs)
+        except ValueError:
+            convs = {}
+
+    converted: list[tuple[str, float, float]] = []
+    for raw_u in units:
+        u = (raw_u or "").strip()
+        if not u:
+            continue
+        c1 = to_canonical(1.0, u, cu, convs)
+        c0 = to_canonical(0.0, u, cu, convs)
+        if c1 is None or c0 is None:
+            if require_all_convertible:
+                return ""
+            continue
+        converted.append((u, c1, c0))
+
+    if not converted:
+        return ""
+
+    first_u, ref_c1, ref_c0 = converted[0]
+    for _, c1, c0 in converted[1:]:
+        if abs(c1 - ref_c1) > 1e-6 or abs(c0 - ref_c0) > 1e-6:
+            return ""
+    return first_u
+
+
+def _ref_incompatible_with_unit_scale(
+    raw_ref_low: Optional[float],
+    raw_ref_high: Optional[float],
+    cand_unit: str,
+    tt: dict,
+    m_sex: Optional[str] = None,
+    m_age: Optional[int] = None,
+) -> bool:
+    """Return True if the row printed positive reference bounds that fit an
+    alternate competing conversion factor strictly better than `cand_unit`."""
+    from .reference import resolve_range
+    from .units import to_canonical
+
+    if raw_ref_low is None and raw_ref_high is None:
+        return False
+
+    cu = (tt.get("canonical_unit") or "").strip()
+    convs = tt.get("conversions") or {}
+    if isinstance(convs, str):
+        try:
+            convs = json.loads(convs)
+        except ValueError:
+            convs = {}
+
+    cat_low, cat_high = tt.get("ref_low"), tt.get("ref_high")
+    if cat_low is None and cat_high is None:
+        cat_low, cat_high = resolve_range(tt.get("slug"), None, None, m_sex, m_age)
+    if cat_low is None and cat_high is None:
+        return False
+
+    cand_scale = to_canonical(1.0, cand_unit, cu, convs)
+    cand_offset = to_canonical(0.0, cand_unit, cu, convs)
+    if cand_scale is None or cand_offset is None or abs(cand_offset) > 1e-9 or cand_scale <= 0:
+        return False
+
+    raw_pairs: list[tuple[float, float]] = []
+    if raw_ref_low is not None and cat_low is not None and raw_ref_low > 0 and cat_low > 0:
+        raw_pairs.append((float(raw_ref_low), float(cat_low)))
+    if raw_ref_high is not None and cat_high is not None and raw_ref_high > 0 and cat_high > 0:
+        raw_pairs.append((float(raw_ref_high), float(cat_high)))
+    if not raw_pairs:
+        return False
+
+    dist_cand = sum(abs(math.log((rb * cand_scale) / cat_b)) for rb, cat_b in raw_pairs)
+    for f in [1.0, *_competing_conversion_factors(tt)]:
+        if abs(f - cand_scale) <= 1e-6 or f <= 0:
+            continue
+        dist_alt = sum(abs(math.log((rb * f) / cat_b)) for rb, cat_b in raw_pairs)
+        if dist_alt + 0.15 < dist_cand:
+            return True
+    return False
+
+
+def _is_physiologically_consistent(
+    raw_value: float,
+    val_canonical: float,
+    tt: dict,
+    hist_canonical_values: list[float],
+    m_sex: Optional[str] = None,
+    m_age: Optional[int] = None,
+) -> bool:
+    """Verify that `val_canonical` (inferred from a member's unanimous historical
+    unit) falls within physiological bounds and is not a disguised alternate-unit
+    reading (e.g. a 2.5x nmol/L <-> ng/mL Vitamin D switch)."""
+    from .reference import resolve_range
+    from .units import known_units, to_canonical
+
+    if not math.isfinite(val_canonical):
+        return False
+
+    eff_low, eff_high = resolve_range(
+        tt.get("slug"), tt.get("ref_low"), tt.get("ref_high"), m_sex, m_age
+    )
+    has_ref = eff_low is not None or eff_high is not None
+
+    if eff_low is not None and eff_high is not None:
+        low_bound = 0.15 * eff_low if eff_low > 0 else (eff_low * 5.0 if eff_low < 0 else 0.0)
+        high_bound = 5.0 * eff_high if eff_high > 0 else None
+        if val_canonical < low_bound:
+            return False
+        if high_bound is not None and val_canonical > high_bound:
+            return False
+    elif eff_high is not None and eff_high > 0:
+        if val_canonical < 0.0 or val_canonical > 5.0 * eff_high:
+            return False
+    elif eff_low is not None and eff_low > 0:
+        if val_canonical < 0.15 * eff_low or val_canonical > 10.0 * eff_low:
+            return False
+
+    pos_hist = [float(v) for v in hist_canonical_values if v is not None and v > 0]
+    hist_med = _median(pos_hist)
+    competing = _competing_conversion_factors(tt)
+
+    if not has_ref:
+        if hist_med is None or val_canonical <= 0:
+            return False
+        return (0.25 * hist_med) <= val_canonical <= (4.0 * hist_med)
+
+    if competing and hist_med is not None and val_canonical > 0:
+        if not ((0.25 * hist_med) <= val_canonical <= (4.0 * hist_med)):
+            return False
+
+        def _in_ref(v: float) -> bool:
+            if eff_low is not None and v < eff_low:
+                return False
+            if eff_high is not None and v > eff_high:
+                return False
+            return True
+
+        if not _in_ref(val_canonical):
+            cu = (tt.get("canonical_unit") or "").strip()
+            convs = tt.get("conversions") or {}
+            if isinstance(convs, str):
+                try:
+                    convs = json.loads(convs)
+                except ValueError:
+                    convs = {}
+            dist_assumed = abs(math.log(val_canonical / hist_med))
+            for alt_u in known_units(cu, convs):
+                alt_val = to_canonical(raw_value, alt_u, cu, convs)
+                if alt_val is None or alt_val <= 0 or abs(alt_val - val_canonical) <= 1e-6:
+                    continue
+                if _in_ref(alt_val) and (abs(math.log(alt_val / hist_med)) + 0.25 < dist_assumed):
+                    return False
+
+    return True
+
+
 def infer_missing_unit(
     raw_name: Optional[str],
     raw_value: Optional[float],
@@ -730,17 +915,32 @@ def infer_missing_unit(
     tt: Optional[dict],
     m_sex: Optional[str] = None,
     m_age: Optional[int] = None,
+    *,
+    conn=None,
+    document_id: Optional[int] = None,
+    item_id: Optional[int] = None,
+    member_id: Optional[int] = None,
+    sibling_units: Optional[list[str]] = None,
 ) -> str:
     """Safely backfill an empty unit on a matched numeric test_type when unambiguous.
 
     (0) Trailing `%` in `raw_name` when `tt["canonical_unit"] == "%"`.
-    (i) `raw_value == 0.0` on a zero-offset linear count/concentration unit (so long
-        as any reported positive reference bound does not clearly belong to an
-        alternate unit scale).
-    (ii) `raw_ref_low` or `raw_ref_high` is present and closely matches
+    (a1) `raw_value == 0.0` on a zero-offset linear count/concentration unit (so long
+         as any reported positive reference bound does not clearly belong to an
+         alternate unit scale).
+    (a2) `raw_ref_low` or `raw_ref_high` is present and closely matches
          `tt["ref_low"]..tt["ref_high"]` in `tt["canonical_unit"]`.
+    (b) Same-document sibling unit inference: other `document_items` in the same
+        `document_id` with the same `test_type_id` and non-empty `raw_unit`
+        convertible via `to_canonical` all agree on the conversion scale within 1e-6.
+    (c) Same-member unanimous historical unit inference: all historical `results.unit`
+        values for `(member_id, test_type_id)` convert to `tt["canonical_unit"]` with
+        the exact same scale factor and the resulting canonical value is
+        physiologically consistent.
     Otherwise returns `""` so `auto_import_items` holds the row for human review.
     """
+    from .units import to_canonical
+
     unit = (raw_unit or "").strip()
     if unit:
         return unit
@@ -768,6 +968,82 @@ def infer_missing_unit(
 
     if _ref_closely_matches_canonical(raw_value, raw_ref_low, raw_ref_high, tt, m_sex, m_age):
         return cu
+
+    tt_id = tt.get("id")
+    convs = tt.get("conversions") or {}
+    if isinstance(convs, str):
+        try:
+            convs = json.loads(convs)
+        except ValueError:
+            convs = {}
+
+    # (b) Same-document sibling unit inference
+    sib_candidates = sibling_units
+    if sib_candidates is None and conn is not None and document_id is not None and tt_id is not None:
+        srows = conn.execute(
+            """SELECT COALESCE(NULLIF(TRIM(di.raw_unit), ''), TRIM(r.unit)) AS eff_u
+                 FROM document_items di
+                 LEFT JOIN results r ON r.id = di.result_id
+                WHERE di.document_id = ?
+                  AND di.test_type_id = ?
+                  AND COALESCE(di.error_reason, '') NOT LIKE 'Suggested match:%'
+                  AND (? IS NULL OR di.id != ?)
+                ORDER BY di.id""",
+            (document_id, tt_id, item_id, item_id),
+        ).fetchall()
+        sib_candidates = [(sr["eff_u"] or "").strip() for sr in srows if (sr["eff_u"] or "").strip()]
+
+    if sib_candidates:
+        has_convertible_sib = any(
+            to_canonical(1.0, (u or "").strip(), cu, convs) is not None
+            for u in sib_candidates
+            if (u or "").strip()
+        )
+        if has_convertible_sib:
+            sib_unit = _unanimous_convertible_unit(
+                sib_candidates, tt, require_all_convertible=False
+            )
+            if sib_unit and not _ref_incompatible_with_unit_scale(
+                raw_ref_low, raw_ref_high, sib_unit, tt, m_sex, m_age
+            ):
+                return sib_unit
+            return ""
+
+    # (c) Same-member unanimous historical unit inference
+    if conn is not None and member_id is not None and tt_id is not None:
+        hrows = conn.execute(
+            """SELECT unit FROM results
+                WHERE member_id = ? AND test_type_id = ? AND TRIM(unit) != ''
+                ORDER BY taken_at DESC, id DESC""",
+            (member_id, tt_id),
+        ).fetchall()
+        seen_u = set()
+        hist_units = []
+        for hr in hrows:
+            u_str = (hr["unit"] or "").strip()
+            if u_str and u_str not in seen_u:
+                seen_u.add(u_str)
+                hist_units.append(u_str)
+
+        if hist_units:
+            hist_unit = _unanimous_convertible_unit(
+                hist_units, tt, require_all_convertible=True
+            )
+            if hist_unit and not _ref_incompatible_with_unit_scale(
+                raw_ref_low, raw_ref_high, hist_unit, tt, m_sex, m_age
+            ):
+                val_c = to_canonical(raw_value, hist_unit, cu, convs)
+                if val_c is not None:
+                    vrows = conn.execute(
+                        """SELECT value_canonical FROM results
+                            WHERE member_id = ? AND test_type_id = ? AND value_canonical IS NOT NULL""",
+                        (member_id, tt_id),
+                    ).fetchall()
+                    hist_vals = [vr["value_canonical"] for vr in vrows]
+                    if _is_physiologically_consistent(
+                        raw_value, val_c, tt, hist_vals, m_sex, m_age
+                    ):
+                        return hist_unit
 
     return ""
 
@@ -827,6 +1103,22 @@ def auto_import_doc_items(conn, doc_id: int) -> dict:
             return out
 
     taken_here = {}
+    sibling_rows = conn.execute(
+        """SELECT di.id, di.test_type_id,
+                  COALESCE(NULLIF(TRIM(di.raw_unit), ''), TRIM(r.unit)) AS eff_u
+             FROM document_items di
+             LEFT JOIN results r ON r.id = di.result_id
+            WHERE di.document_id = ?
+              AND di.test_type_id IS NOT NULL
+              AND COALESCE(di.error_reason, '') NOT LIKE 'Suggested match:%'
+            ORDER BY di.id""",
+        (doc_id,),
+    ).fetchall()
+    doc_sibling_units: dict[int, list[tuple[int, str]]] = {}
+    for srow in sibling_rows:
+        su = (srow["eff_u"] or "").strip()
+        if su:
+            doc_sibling_units.setdefault(srow["test_type_id"], []).append((srow["id"], su))
 
     for it in pending:
         # Defense-in-depth: unconfirmed low-confidence AI suggestions carry
@@ -866,6 +1158,9 @@ def auto_import_doc_items(conn, doc_id: int) -> dict:
                 hold(it["id"], "No value reported")
                 continue
             if not eff_unit:
+                sibs = [
+                    u for sid, u in doc_sibling_units.get(tt["id"], []) if sid != it["id"]
+                ]
                 eff_unit = infer_missing_unit(
                     it["raw_name"],
                     it["raw_value"],
@@ -875,6 +1170,11 @@ def auto_import_doc_items(conn, doc_id: int) -> dict:
                     tt,
                     m_sex,
                     m_age,
+                    conn=conn,
+                    document_id=doc_id,
+                    item_id=it["id"],
+                    member_id=member_id,
+                    sibling_units=sibs,
                 )
             canonical = to_canonical(
                 it["raw_value"], eff_unit, tt["canonical_unit"], tt["conversions"]
