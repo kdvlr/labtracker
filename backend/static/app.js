@@ -104,6 +104,19 @@ function getStoredAccent() {
   return localStorage.getItem("accentColor") || null;
 }
 
+function contrastInkForHex(hex) {
+  if (!hex || typeof hex !== "string") return null;
+  const m = hex.trim().match(/^#?([0-9a-f]{6})$/i);
+  if (!m) return null;
+  const n = parseInt(m[1], 16);
+  const r = ((n >> 16) & 255) / 255;
+  const g = ((n >> 8) & 255) / 255;
+  const b = (n & 255) / 255;
+  const toLin = (c) => (c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
+  const lum = 0.2126 * toLin(r) + 0.7152 * toLin(g) + 0.0722 * toLin(b);
+  return lum > 0.36 ? "#10161c" : "#ffffff";
+}
+
 function applyTheme(appearance = getStoredAppearance(), style = getStoredThemeStyle()) {
   const dark = appearance === "dark" || (appearance === "auto" && !isDaytime());
   document.documentElement.classList.toggle("dark", dark);
@@ -113,11 +126,19 @@ function applyTheme(appearance = getStoredAppearance(), style = getStoredThemeSt
   const accent = getStoredAccent();
   if (accent) {
     document.documentElement.style.setProperty("--accent", accent);
+    const ink = contrastInkForHex(accent);
+    if (ink) document.documentElement.style.setProperty("--accent-ink", ink);
   } else {
     document.documentElement.style.removeProperty("--accent");
+    document.documentElement.style.removeProperty("--accent-ink");
   }
 
   updateSidebarThemeBtn();
+  try {
+    if (state.members && state.members.length && typeof renderMobileTopbar === "function") {
+      renderMobileTopbar();
+    }
+  } catch {}
 }
 
 function setAppearance(a) {
@@ -560,22 +581,18 @@ function decimalsFor(step) {
 const fmtTick = (v, dec) => Number(v).toLocaleString(undefined, { minimumFractionDigits: dec, maximumFractionDigits: dec });
 
 function trendChart(points, opts) {
-  // opts: { unit, zones (canonical), convert }
-  // On a phone the SVG is scaled down to fit, which shrinks its text with it —
-  // a 720-wide chart squeezed onto a 360px screen renders 13px labels at ~7px.
-  // Use a viewBox close to the real width there so the type stays readable.
+  // opts: { unit, zones (canonical), convert, onViewDoc }
+  // Visual-first interactive chart: tapping/clicking a specific data point opens
+  // a crisp floating pop-up anchored directly to that point (no static prose wall).
   const narrow = isNarrow();
-  const W = narrow ? 330 : 720, H = narrow ? 250 : 300;
-  const m = narrow ? { t: 22, r: 46, b: 30, l: 46 } : { t: 24, r: 64, b: 34, l: 58 };
+  const W = narrow ? 350 : 960, H = narrow ? 240 : 300;
+  const m = narrow ? { t: 22, r: 24, b: 30, l: 44 } : { t: 24, r: 44, b: 34, l: 58 };
   const iw = W - m.l - m.r, ih = H - m.t - m.b;
   const conv = opts.convert;
   const vals = points.map((p) => conv(p.value_canonical));
-  // Work in display units throughout, zone boundaries included.
   const dz = opts.zones ? opts.zones.map((z) => ({ c: z.c, label: z.label, to: z.to == null ? null : conv(z.to) })) : null;
 
   let lo = Math.min(...vals), hi = Math.max(...vals);
-  // Pull in the boundaries of the band the latest value sits in, so the chart
-  // always shows the value *in context* rather than floating in one flat colour.
   if (dz) {
     const az = zoneOf(vals[vals.length - 1], dz);
     const i = dz.indexOf(az);
@@ -584,12 +601,12 @@ function trendChart(points, opts) {
     }
   }
   if (lo === hi) { const d = Math.abs(lo) * 0.1 || 1; lo -= d; hi += d; }
-  const padv = (hi - lo) * 0.15;
+  const padv = (hi - lo) * 0.18;
   lo -= padv; hi += padv;
   const step = niceStep(hi - lo, 5);
   lo = Math.floor(lo / step) * step;
   hi = Math.ceil(hi / step) * step;
-  if (Math.min(...vals) >= 0 && lo < 0) lo = 0;   // lab values don't go negative
+  if (Math.min(...vals) >= 0 && lo < 0) lo = 0;
   const dec = decimalsFor(step);
   const span = hi - lo || 1;
 
@@ -600,9 +617,10 @@ function trendChart(points, opts) {
   const ys = (v) => m.t + ih - ((v - lo) / span) * ih;
   const clampY = (y) => Math.max(m.t, Math.min(m.t + ih, y));
 
-  const svg = svgNode("svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H, class: "trend-svg" + (points.length > 4 ? " has-tooltips" : ""), style: "max-width:100%;height:auto;display:block" });
+  const stage = el("div", { class: "chart-stage" });
+  const svg = svgNode("svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H, class: "trend-svg", style: "width:100%;height:auto;display:block" });
 
-  // Zone bands — the same green / amber / red story as the range bar.
+  // Zone bands
   if (dz) {
     let prev = null;
     for (const z of dz) {
@@ -618,7 +636,7 @@ function trendChart(points, opts) {
     }
   }
 
-  // y gridlines + ticks on round values
+  // y gridlines + ticks
   for (let v = lo; v <= hi + step * 1e-9; v += step) {
     const y = ys(v);
     svg.append(svgNode("line", { x1: m.l, x2: m.l + iw, y1: y, y2: y, class: "grid-line" }));
@@ -628,9 +646,6 @@ function trendChart(points, opts) {
   }
   svg.append(svgNode("line", { x1: m.l, x2: m.l + iw, y1: m.t + ih, y2: m.t + ih, class: "axis-line" }));
 
-  // unit caption, so the scale is readable without the legend. Anchored to the
-  // left edge — right-anchoring it to the axis pushed longer units (mg/dL) off
-  // the canvas once the margins tightened on phones.
   if (opts.unit) {
     const u = svgNode("text", { x: 1, y: m.t - 9, "text-anchor": "start", class: "tick axis-unit" });
     u.textContent = opts.unit;
@@ -638,82 +653,137 @@ function trendChart(points, opts) {
   }
 
   // x ticks
-  const nx = Math.min(points.length, 5);
+  const nx = Math.min(points.length, narrow ? 4 : 6);
   for (let i = 0; i < nx; i++) {
     const t = points.length === 1 ? tmin : tmin + (tspan * i) / (nx - 1);
-    const lbl = svgNode("text", { x: xs(t), y: H - 12, "text-anchor": "middle", class: "tick" });
+    const lbl = svgNode("text", { x: xs(t), y: H - 10, "text-anchor": "middle", class: "tick" });
     lbl.textContent = new Date(t).toLocaleDateString(undefined, { month: "short", year: "2-digit" });
     svg.append(lbl);
   }
 
-  // dotted connector between readings (only meaningful with more than one)
+  // Solid crisp trend line
   if (points.length > 1) {
     const d = "M" + points.map((p, i) => `${xs(times[i]).toFixed(1)},${ys(vals[i]).toFixed(1)}`).join(" L");
-    svg.append(svgNode("path", { d, class: "series-line dotted" }));
+    svg.append(svgNode("path", { d, class: "series-line" }));
   }
 
-  // points, coloured by the band they land in
+  // Floating pop-up element (hidden until a specific point is tapped/selected)
+  let activeIdx = null;
+  let popoverEl = null;
+  const circleEls = [];
+  const pillEls = [];
+
+  const hidePopover = () => {
+    activeIdx = null;
+    if (popoverEl) { popoverEl.remove(); popoverEl = null; }
+    circleEls.forEach((c) => c.classList.remove("selected"));
+    pillEls.forEach((b) => b.classList.remove("active"));
+  };
+
+  const showPopover = (idx) => {
+    if (activeIdx === idx && popoverEl) {
+      hidePopover();
+      return;
+    }
+    hidePopover();
+    activeIdx = idx;
+    const p = points[idx];
+    const cx = xs(times[idx]), cy = ys(vals[idx]);
+    const zInfo = dz ? zoneOf(vals[idx], dz) : { c: "green", label: "Recorded" };
+    const valStr = `${fmtVal(conv(p.value_canonical), p.qualifier)}${opts.unit ? " " + opts.unit : ""}`;
+
+    if (circleEls[idx]) circleEls[idx].classList.add("selected");
+    if (pillEls[idx]) pillEls[idx].classList.add("active");
+
+    const xPct = (cx / W) * 100;
+    const yPct = (cy / H) * 100;
+    // Clamp horizontal center so the floating card stays inside the chart bounds
+    const clampedX = Math.max(26, Math.min(74, xPct));
+    const arrowPct = Math.max(12, Math.min(88, 50 + (xPct - clampedX) * 1.4));
+    const placeBelow = yPct < 22;
+
+    const pop = el("div", {
+      class: "chart-floating-popover" + (placeBelow ? " below" : ""),
+      style: `left:${clampedX.toFixed(1)}%;top:${(placeBelow ? yPct + 8 : yPct - 7).toFixed(1)}%;--arrow-left:${arrowPct.toFixed(1)}%;`,
+      onclick: (e) => e.stopPropagation(),
+    }, [
+      el("div", { class: "cfp-top" }, [
+        el("span", { class: "cfp-date" }, fmtDate(p.taken_at)),
+        el("button", { class: "cfp-close", "aria-label": "Close popup", onclick: hidePopover }, "✕"),
+      ]),
+      el("div", { style: "display:flex;align-items:center;gap:8px;margin-top:4px;flex-wrap:wrap;" }, [
+        el("span", { class: "cfp-val " + zInfo.c }, valStr),
+        el("span", { class: "status-badge " + (BADGE_CLASS[zInfo.c] || "na"), style: "font-size:11px;padding:2px 8px;" }, zInfo.label),
+      ]),
+      p.lab_name || p.document_filename ? el("div", { class: "cfp-meta" }, p.lab_name || p.document_filename) : null,
+      p.document_id ? el("button", {
+        class: "cfp-link",
+        onclick: () => {
+          if (typeof openDocumentPdf === "function") openDocumentPdf(p.document_id, p.source_page || 1);
+          else window.open(`/api/documents/${p.document_id}/file${p.source_page ? "#page=" + p.source_page : ""}`, "_blank");
+        },
+      }, "View PDF →") : null,
+    ].filter(Boolean));
+
+    stage.append(pop);
+    popoverEl = pop;
+  };
+
+  // Click empty chart background to dismiss floating pop-up
+  svg.addEventListener("click", (e) => {
+    if (!e.target.closest(".pt-group")) hidePopover();
+  });
+
+  // Points with 48px touch hit halos
   points.forEach((p, i) => {
     const isLast = i === points.length - 1;
     const cx = xs(times[i]), cy = ys(vals[i]);
     const zc = dz ? zoneOf(vals[i], dz).c : "green";
-    
-    // Create group for circle and interactive tooltip
-    const ptGroup = svgNode("g", { class: "pt-group" });
-    
-    if (isLast) ptGroup.append(svgNode("circle", { cx, cy, r: 11, class: "pt-halo " + zc }));
-    
-    const c = svgNode("circle", { cx, cy, r: isLast ? 6 : 4, class: "pt " + zc + (isLast ? " latest" : "") });
-    const title = svgNode("title");
-    title.textContent = `${fmtDate(p.taken_at)}: ${fmtVal(conv(p.value_canonical), p.qualifier)} ${opts.unit}`
-      + (dz ? ` — ${zoneOf(vals[i], dz).label}` : "")
-      + `\nreported: ${fmtVal(p.value, p.qualifier)} ${p.unit}`;
-    c.append(title);
+
+    const ptGroup = svgNode("g", {
+      class: "pt-group",
+      role: "button",
+      tabindex: "0",
+      "aria-label": `${fmtDate(p.taken_at)}: ${fmtVal(conv(p.value_canonical), p.qualifier)} ${opts.unit || ""}`,
+    });
+
+    if (isLast) ptGroup.append(svgNode("circle", { cx, cy, r: narrow ? 13 : 11, class: "pt-halo " + zc }));
+    const c = svgNode("circle", { cx, cy, r: isLast ? 7.5 : 6, class: "pt " + zc + (isLast ? " latest" : "") });
+    circleEls.push(c);
     ptGroup.append(c);
-    
-    // Interactive tooltip popup inside the group
-    const valStr = `${fmtVal(conv(p.value_canonical), p.qualifier)}${opts.unit ? " " + opts.unit : ""}`;
-    const textLen = valStr.length;
-    const rectW = Math.max(64, textLen * 7.5 + 12);
-    const rectH = 22;
-    const r = 4;
-    const aw = 10;
-    const ah = 4;
-    const y0 = cy - 31;
-    const xLeft = cx - rectW / 2;
-    const xRight = cx + rectW / 2;
-    
-    const dPath = `M ${(xLeft + r).toFixed(1)} ${y0.toFixed(1)} ` +
-                  `H ${(xRight - r).toFixed(1)} ` +
-                  `A ${r} ${r} 0 0 1 ${xRight.toFixed(1)} ${(y0 + r).toFixed(1)} ` +
-                  `V ${(y0 + rectH - r).toFixed(1)} ` +
-                  `A ${r} ${r} 0 0 1 ${(xRight - r).toFixed(1)} ${(y0 + rectH).toFixed(1)} ` +
-                  `H ${(cx + aw / 2).toFixed(1)} ` +
-                  `L ${cx.toFixed(1)} ${(y0 + rectH + ah).toFixed(1)} ` +
-                  `L ${(cx - aw / 2).toFixed(1)} ${(y0 + rectH).toFixed(1)} ` +
-                  `H ${(xLeft + r).toFixed(1)} ` +
-                  `A ${r} ${r} 0 0 1 ${xLeft.toFixed(1)} ${(y0 + rectH - r).toFixed(1)} ` +
-                  `V ${(y0 + r).toFixed(1)} ` +
-                  `A ${r} ${r} 0 0 1 ${(xLeft + r).toFixed(1)} ${y0.toFixed(1)} Z`;
-                  
-    const tooltipGroup = svgNode("g", { class: "chart-tooltip" });
-    const bg = svgNode("path", { d: dPath, class: "tooltip-bg" });
-    const txt = svgNode("text", { x: cx, y: y0 + 15, "text-anchor": "middle", class: "tooltip-text" });
-    txt.textContent = valStr;
-    tooltipGroup.append(bg, txt);
-    ptGroup.append(tooltipGroup);
-    
+
+    // Large invisible 48px touch target halo
+    const hit = svgNode("circle", { cx, cy, r: 22, class: "pt-hit-halo" });
+    ptGroup.append(hit);
+
+    ptGroup.addEventListener("click", (e) => { e.stopPropagation(); showPopover(i); });
+    ptGroup.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); showPopover(i); }
+    });
     svg.append(ptGroup);
-    
-    // Label the readings statically if there are 4 or fewer points.
-    if (points.length <= 4) {
-      const lx = cx > m.l + iw - 40 ? cx - 12 : cx + 12;
-      const lbl = svgNode("text", { x: lx, y: cy - 12, "text-anchor": cx > m.l + iw - 40 ? "end" : "start", class: "pt-label " + zc });
-      lbl.textContent = valStr;
-      svg.append(lbl);
-    }
   });
-  return svg;
+
+  stage.append(svg);
+
+  // Compact visual recent-readings pill strip right below the chart (tap any pill to pop up that point)
+  if (points.length >= 1) {
+    const strip = el("div", { class: "chart-recent-strip" });
+    const recentIndices = points.map((_, i) => i).reverse().slice(0, 6);
+    for (const idx of recentIndices) {
+      const p = points[idx];
+      const dShort = new Date(p.taken_at).toLocaleDateString(undefined, { month: "short", year: "2-digit" });
+      const valShort = `${fmtVal(conv(p.value_canonical), p.qualifier)}`;
+      const pill = el("button", {
+        class: "chart-recent-pill",
+        onclick: (e) => { e.stopPropagation(); showPopover(idx); },
+      }, `${dShort} · ${valShort}`);
+      pillEls[idx] = pill;
+      strip.append(pill);
+    }
+    stage.append(strip);
+  }
+
+  return stage;
 }
 
 // unit conversion for a test type in the frontend (from canonical to display unit)
@@ -853,9 +923,103 @@ function renderLockBtn() {
   };
 }
 
+function renderMobileTopbar() {
+  const bar = document.getElementById("mobile-topbar");
+  if (!bar) return;
+  bar.innerHTML = "";
+
+  const active = state.members.find((m) => m.id === state.activeMember) || state.members[0];
+  const switcherWrap = el("div", { class: "mobile-switcher-wrap" });
+  let menuOpen = false;
+  let menuEl = null;
+
+  const closeMenu = () => {
+    menuOpen = false;
+    if (menuEl) { menuEl.remove(); menuEl = null; }
+    document.removeEventListener("click", onDocClick);
+  };
+  const onDocClick = (e) => {
+    if (!switcherWrap.contains(e.target)) closeMenu();
+  };
+
+  const switcherBtn = el("button", {
+    class: "mobile-switcher-btn",
+    "aria-haspopup": "menu",
+    onclick: (e) => {
+      e.stopPropagation();
+      if (menuOpen) { closeMenu(); return; }
+      menuOpen = true;
+      menuEl = el("div", { class: "mobile-switcher-menu", role: "menu" }, [
+        ...state.members.map((m) => el("button", {
+          class: "member-item" + (m.id === state.activeMember ? " active" : ""),
+          onclick: () => { closeMenu(); navigateTo("overview", { activeMember: m.id }); },
+        }, [
+          el("span", { class: "avatar", style: `background:${m.color || "#5c554e"}` }, initials(m.name)),
+          el("span", {}, m.name),
+        ])),
+        el("button", {
+          class: "ghost-btn",
+          onclick: () => { closeMenu(); openAddMember(); },
+        }, "＋ Add family member"),
+      ]);
+      switcherWrap.append(menuEl);
+      setTimeout(() => document.addEventListener("click", onDocClick), 0);
+    },
+  }, active ? [
+    el("span", { class: "avatar", style: `background:${active.color || "#00796b"}` }, initials(active.name)),
+    el("span", { class: "mobile-switcher-name" }, active.name),
+    el("span", { style: "font-size:13px;opacity:0.7" }, "▾"),
+  ] : [
+    el("span", {}, "🩸 Rakta Charitra"),
+  ]);
+  switcherWrap.append(switcherBtn);
+
+  const actions = el("div", { class: "mobile-topbar-actions" });
+  if (state.access && state.access.has_pin) {
+    const locked = !state.access.unlocked;
+    actions.append(el("button", {
+      class: "mobile-icon-btn",
+      "aria-label": locked ? "Unlock private profiles" : "Lock private profiles",
+      onclick: () => locked ? openUnlockModal() : lockDevice(),
+    }, locked ? "🔒" : "🔓"));
+  }
+  const app = getStoredAppearance();
+  const dark = document.documentElement.classList.contains("dark");
+  actions.append(el("button", {
+    class: "mobile-icon-btn",
+    "aria-label": "Switch light or dark theme",
+    onclick: () => {
+      const next = app === "auto" ? "light" : (app === "light" ? "dark" : "auto");
+      setAppearance(next);
+    },
+  }, app === "auto" ? "🌓" : (dark ? "🌙" : "☀️")));
+
+  bar.append(switcherWrap, actions);
+}
+
+function renderAskAiFab() {
+  const root = document.getElementById("fab-root");
+  if (!root) return;
+  root.innerHTML = "";
+  const member = state.members.find((m) => m.id === state.activeMember) || state.members[0];
+  if (!member) return;
+  const showViews = ["overview", "detail", "household", "documents"];
+  if (!showViews.includes(state.view)) return;
+  root.append(el("button", {
+    class: "ask-ai-fab",
+    "aria-label": `Ask AI about ${member.name}'s lab results`,
+    onclick: () => openAsk(member),
+  }, [
+    el("span", { class: "ask-ai-fab-ico" }, "✦"),
+    el("span", {}, "Ask AI"),
+  ]));
+}
+
 function render() {
   renderSidebar();
   renderLockBtn();
+  renderMobileTopbar();
+  renderAskAiFab();
   const main = $("#main");
   main.innerHTML = "";
   document.querySelectorAll(".nav-btn").forEach((b) => b.classList.remove("active"));
@@ -1027,6 +1191,20 @@ async function renderHealthAnalysis(mount, member) {
   };
 
   if (!data.analysis) {
+    if (isNarrow()) {
+      card.style.padding = "0";
+      card.style.background = "none";
+      card.style.border = "none";
+      card.style.boxShadow = "none";
+      card.append(el("div", { class: "analysis-collapsed-bar", style: "cursor:default;" }, [
+        el("div", { class: "analysis-collapsed-left" }, [
+          el("span", { style: "font-size:20px;flex:none;" }, "🩺"),
+          el("div", { class: "analysis-collapsed-title" }, "AI Health Summary"),
+        ]),
+        el("button", { class: "btn btn-primary btn-sm", onclick: generate }, "✨ Analyze"),
+      ]));
+      return;
+    }
     // Never generated — a clear one-tap call to action.
     card.append(
       el("div", { class: "analysis-head" }, el("div", { class: "analysis-title" }, "🩺 Full Health Analysis")),
@@ -1042,13 +1220,55 @@ function renderAnalysisBody(card, data, member, regenerate) {
   card.innerHTML = "";
   const a = data.analysis || {};
 
+  // On mobile phones, keep the primary overview strictly visual & above the fold:
+  // collapse the long-form AI prose into a single tappable bar by default.
+  if (isNarrow() && !card.dataset.expanded) {
+    const problems = Array.isArray(a.problem_areas) ? a.problem_areas : [];
+    const summaryHint = a.headline
+      ? a.headline
+      : (problems.length ? `${problems.length} area${problems.length > 1 ? "s" : ""} noted — tap to read` : "All clear — tap to read full notes");
+    const bar = el("button", {
+      class: "analysis-collapsed-bar",
+      onclick: () => {
+        card.dataset.expanded = "1";
+        renderAnalysisBody(card, data, member, regenerate);
+      },
+    }, [
+      el("div", { class: "analysis-collapsed-left" }, [
+        el("span", { style: "font-size:20px;flex:none;" }, "🩺"),
+        el("div", { style: "min-width:0;" }, [
+          el("div", { class: "analysis-collapsed-title" }, "Full Health Analysis"),
+          el("div", { class: "analysis-collapsed-sub" }, summaryHint),
+        ]),
+      ]),
+      el("span", { style: "font-weight:700;color:var(--accent);flex:none;" }, "Read ▾"),
+    ]);
+    card.style.padding = "0";
+    card.style.background = "none";
+    card.style.border = "none";
+    card.style.boxShadow = "none";
+    card.append(bar);
+    return;
+  }
+  card.style.padding = "";
+  card.style.background = "";
+  card.style.border = "";
+  card.style.boxShadow = "";
+
   const genLabel = data.generated_at ? `Generated ${fmtDateTime(data.generated_at)}` : "";
+  const headRight = el("div", { style: "display:flex;gap:8px;align-items:center;" }, [
+    el("button", { class: "btn btn-sm", onclick: regenerate }, "↻ Regenerate"),
+    isNarrow() ? el("button", {
+      class: "btn btn-sm",
+      onclick: () => { delete card.dataset.expanded; renderAnalysisBody(card, data, member, regenerate); },
+    }, "Hide ▴") : null,
+  ].filter(Boolean));
   card.append(el("div", { class: "analysis-head" }, [
     el("div", {}, [
       el("div", { class: "analysis-title" }, "🩺 Full Health Analysis"),
       genLabel ? el("div", { class: "page-sub", style: "margin-top:2px;font-size:13px" }, genLabel) : null,
     ]),
-    el("button", { class: "btn btn-sm", onclick: regenerate }, "↻ Regenerate"),
+    headRight,
   ]));
 
   if (data.stale) {
@@ -1197,7 +1417,7 @@ async function renderOverview(main) {
       el("h1", { class: "page-title" }, member.name),
       el("p", { class: "page-sub" }, "Lab results overview" + (meta ? " · " + meta : "")),
     ]),
-    el("div", { class: "head-actions" }, [
+    el("div", { class: "head-actions overview-head-desktop-only" }, [
       el("button", { class: "btn", onclick: () => openEditMember(member) }, "✎ Edit"),
       el("button", { class: "btn", onclick: () => openMemberHistory(member.id) }, "📁 Reports History"),
       el("button", { class: "btn", onclick: () => { navigateTo("report", { _report: { member } }); } }, "🖨 Doctor report"),
@@ -1270,7 +1490,16 @@ async function renderOverview(main) {
     ]));
     return;
   }
-  // Whole-member AI analysis — the "what does all of this mean together" card.
+  // Compute clinical status totals right away for the Visual Health Snapshot
+  const totals = { red: 0, amber: 0, green: 0 };
+  for (const s of summary) { const st = statusOf(s); if (totals[st] != null) totals[st]++; }
+  const attnTotal = totals.red + totals.amber;
+
+  // Senior-friendly Visual Health Snapshot (2 big color-coded tiles above the fold)
+  const snapshotGrid = el("div", { class: "senior-snapshot-grid" });
+  main.append(snapshotGrid);
+
+  // Whole-member AI analysis (collapsed by default on mobile so biomarkers stay above the fold)
   const analysisMount = el("div");
   main.append(analysisMount);
   renderHealthAnalysis(analysisMount, member);
@@ -1283,7 +1512,8 @@ async function renderOverview(main) {
     const q = (state.search || "").trim().toLowerCase();
     const flt = state.statusFilter;
     let rows = q ? summary.filter((s) => s.name.toLowerCase().includes(q)) : summary.slice();
-    if (flt) rows = rows.filter((s) => statusOf(s) === flt);
+    if (flt === "attn") rows = rows.filter((s) => ["red", "amber"].includes(statusOf(s)));
+    else if (flt) rows = rows.filter((s) => statusOf(s) === flt);
     const byCat = {};
     for (const s of rows) (byCat[s.category || "Other"] ||= []).push(s);
     const cats = Object.keys(byCat);
@@ -1297,9 +1527,7 @@ async function renderOverview(main) {
     toggleAllBtn,
   ]));
 
-  // Overall status filter below — same pill UI as the category indicators.
-  const totals = { red: 0, amber: 0, green: 0 };
-  for (const s of summary) { const st = statusOf(s); if (totals[st] != null) totals[st]++; }
+  // Overall status filter pills
   const summaryStrip = el("div", { class: "status-summary" });
   const chip = (key, cls, text) => el("button", {
     class: `filter-pill ${cls}` + (state.statusFilter === key ? " active" : ""),
@@ -1314,6 +1542,31 @@ async function renderOverview(main) {
   main.append(listMount);
 
   function paint() {
+    // Paint Senior-Friendly Visual Health Snapshot tiles
+    snapshotGrid.innerHTML = "";
+    snapshotGrid.append(
+      el("button", {
+        class: "senior-stat-tile attn" + (state.statusFilter === "attn" ? " active" : ""),
+        onclick: () => { state.statusFilter = state.statusFilter === "attn" ? null : "attn"; paint(); },
+      }, [
+        el("span", { class: "senior-stat-ico" }, "⚠️"),
+        el("div", {}, [
+          el("div", { class: "senior-stat-num" }, String(attnTotal)),
+          el("div", { class: "senior-stat-lbl" }, attnTotal === 1 ? "Needs Attention" : "Need Attention"),
+        ]),
+      ]),
+      el("button", {
+        class: "senior-stat-tile good" + (state.statusFilter === "green" ? " active" : ""),
+        onclick: () => { state.statusFilter = state.statusFilter === "green" ? null : "green"; paint(); },
+      }, [
+        el("span", { class: "senior-stat-ico" }, "✓"),
+        el("div", {}, [
+          el("div", { class: "senior-stat-num" }, String(totals.green)),
+          el("div", { class: "senior-stat-lbl" }, "Normal"),
+        ]),
+      ])
+    );
+
     // Repaint the filter pills (active state) each time; hide zero counts.
     summaryStrip.innerHTML = "";
     if (totals.red) summaryStrip.append(chip("red", "out", `${totals.red} out of range`));
@@ -1325,9 +1578,10 @@ async function renderOverview(main) {
     const q = (state.search || "").trim().toLowerCase();
     const flt = state.statusFilter;
     let rows = q ? summary.filter((s) => s.name.toLowerCase().includes(q)) : summary.slice();
-    if (flt) rows = rows.filter((s) => statusOf(s) === flt);
+    if (flt === "attn") rows = rows.filter((s) => ["red", "amber"].includes(statusOf(s)));
+    else if (flt) rows = rows.filter((s) => statusOf(s) === flt);
     if (!rows.length) {
-      const msg = flt ? `No biomarkers are ${{ red: "out of range", amber: "borderline", green: "in range" }[flt]}${q ? " matching your search" : ""}.` : "No biomarkers match your search.";
+      const msg = flt ? `No biomarkers are ${{ attn: "needing attention", red: "out of range", amber: "borderline", green: "in range" }[flt]}${q ? " matching your search" : ""}.` : "No biomarkers match your search.";
       listMount.append(el("div", { class: "overview-empty-cat" }, msg));
       toggleAllBtn.style.display = "none";
       return;
@@ -1534,7 +1788,11 @@ function effectiveZones(s) {
   const lo = rangeLow(s), hi = rangeHigh(s);
   let zones = (Array.isArray(s.zones) && s.zones.length) ? s.zones : null;
   if (!zones) {
-    if (lo != null && hi != null) zones = [{ to: lo, c: "red", label: "Low" }, { to: hi, c: "green", label: "In range" }, { to: null, c: "red", label: "High" }];
+    if (lo != null && hi != null) {
+      zones = lo <= 0
+        ? [{ to: hi, c: "green", label: "In range" }, { to: null, c: "red", label: "High" }]
+        : [{ to: lo, c: "red", label: "Low" }, { to: hi, c: "green", label: "In range" }, { to: null, c: "red", label: "High" }];
+    }
     else if (hi != null) zones = [{ to: hi, c: "green", label: "In range" }, { to: null, c: "red", label: "High" }];
     else if (lo != null) zones = [{ to: lo, c: "red", label: "Low" }, { to: null, c: "green", label: "In range" }];
     else return null;
@@ -1578,10 +1836,15 @@ const BADGE_CLASS = { green: "ok", amber: "warn", red: "bad", na: "na" };
 // ---------------- household (everyone at a glance) ----------------
 async function renderHousehold(main) {
   document.querySelectorAll('[data-view="household"]').forEach((b) => b.classList.add("active"));
-  main.append(el("div", { class: "page-head" }, el("div", {}, [
-    el("h1", { class: "page-title" }, "Household"),
-    el("p", { class: "page-sub" }, "Everyone at a glance — who needs a closer look."),
-  ])));
+  main.append(el("div", { class: "page-head" }, [
+    el("div", {}, [
+      el("h1", { class: "page-title" }, "Household"),
+      el("p", { class: "page-sub" }, "Everyone at a glance — who needs a closer look."),
+    ]),
+    el("div", { class: "head-actions" }, [
+      el("button", { class: "btn btn-primary", onclick: openAddMember }, "＋ Add family member"),
+    ]),
+  ]));
 
   // Fetch documents for the waiting results banner
   let docs = [];
@@ -1830,15 +2093,30 @@ async function renderDetail(main) {
     api(`/members/${member.id}/summary`),
   ]);
   state._detail.unit = state._detail.unit || t.canonical_unit;
-  state._detail.tab = state._detail.tab || "description";
+  state._detail.tab = state._detail.tab || (isNarrow() ? "results" : "description");
 
-  main.append(el("div", { class: "detail-head" }, [
+  const displayUnit = state._detail.unit;
+  const convert = converter(t, displayUnit);
+
+  const openInfoSheet = () => {
+    const infoBody = [descriptionSection(t)];
+    if (rows.length) infoBody.unshift(aiSummaryBlock(t, member));
+    openModal(`About ${t.name}`, infoBody, [
+      el("button", { class: "btn btn-primary", onclick: closeModal }, "Done"),
+    ]);
+  };
+
+  main.append(el("div", { class: "detail-head", style: "display:flex;align-items:center;justify-content:space-between;gap:10px;" }, [
     el("button", { class: "back", onclick: () => { navigateBack(); } }, "← Back"),
+    el("button", {
+      class: "detail-info-btn",
+      "aria-label": `About ${t.name}`,
+      title: `About ${t.name}`,
+      onclick: openInfoSheet,
+    }, "i"),
   ]));
 
   const last = rows[rows.length - 1];
-  // eff_ref_* is the server-reconciled range for this result (report range whole,
-  // else the catalog range for this member's sex/age at that draw).
   const pseudo = {
     zones: t.zones,
     ref_low: last ? last.eff_ref_low : t.ref_low,
@@ -1847,6 +2125,8 @@ async function renderDetail(main) {
   };
   const qual = isQualitative(pseudo);
   const zones = qual ? null : effectiveZones(pseudo);
+  const displayZones = zones ? zones.map((zItem) => ({ c: zItem.c, label: zItem.label, to: zItem.to == null ? null : convert(zItem.to) })) : null;
+  const displayVal = !qual && last && last.value_canonical != null ? convert(last.value_canonical) : null;
   const z = !qual && last && zones ? zoneOf(last.value_canonical, zones) : null;
   const c = qual ? statusOf(pseudo) : (z ? z.c : "na");
   const badgeText = qual
@@ -1864,7 +2144,7 @@ async function renderDetail(main) {
     ]),
   ]));
 
-function zoneLegend(zones, value, canonical_unit) {
+function zoneLegend(zones, value, unitLabel) {
   const wrap = el("div", { style: "display: flex; gap: 16px; margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--border); flex-wrap: wrap;" });
   let prev = null;
   const activeZone = zoneOf(value, zones);
@@ -1886,35 +2166,31 @@ function zoneLegend(zones, value, canonical_unit) {
     const activeStyle = isActive ? "font-weight: 750; color: var(--text-primary);" : "font-weight: 500; color: var(--text-secondary);";
     const dotStyle = `width: 7px; height: 7px; border-radius: 50%; background: ${fill[z.c]}; display: inline-block; transition: all 0.15s ease; ${isActive ? "transform: scale(1.4); box-shadow: 0 0 4px " + fill[z.c] + ";" : ""}`;
 
-    wrap.append(el("div", { style: `display: flex; align-items: center; gap: 6px; font-size: 12px; ${activeStyle}` }, [
+    wrap.append(el("div", { style: `display: flex; align-items: center; gap: 6px; font-size: 12.5px; ${activeStyle}` }, [
       el("span", { style: dotStyle }),
       el("span", {}, z.label),
-      el("span", { style: "color: var(--muted); font-size: 11px;" }, `(${rangeText} ${canonical_unit || ""})`)
+      el("span", { style: "color: var(--muted); font-size: 11.5px;" }, `(${rangeText} ${unitLabel || ""})`)
     ]));
   }
   return wrap;
 }
 
-  // headline value + multi-zone bar
+  // headline value + multi-zone bar (unified in displayUnit!)
   if (last) {
-    const headlineCard = el("div", { class: "card", style: "margin-bottom:20px" }, [
-      el("div", { class: "bio-value " + c, style: "font-size:26px" }, qual
+    const headlineCard = el("div", { class: "card", style: "margin-bottom:16px" }, [
+      el("div", { class: "bio-value " + c, style: "font-size:32px" }, qual
         ? [last.value_text]
-        : [fmtVal(last.value_canonical, last.qualifier), t.canonical_unit ? el("span", { class: "u" }, t.canonical_unit) : null]),
+        : [fmtVal(displayVal, last.qualifier), displayUnit ? el("span", { class: "u" }, displayUnit) : null]),
       el("div", { class: "bio-date", style: "margin-bottom:2px" }, `Latest · ${fmtDate(last.taken_at)}`),
-      qual ? null : rangeBar(last.value_canonical, zones),
+      qual ? null : rangeBar(displayVal, displayZones),
     ]);
-    if (!qual && zones && zones.length) {
-      headlineCard.append(zoneLegend(zones, last.value_canonical, t.canonical_unit));
+    if (!qual && displayZones && displayZones.length) {
+      headlineCard.append(zoneLegend(displayZones, displayVal, displayUnit));
     }
     main.append(headlineCard);
   }
 
-
-  const displayUnit = state._detail.unit;
-  const convert = converter(t, displayUnit);
-
-  // trend chart — only for numeric markers; text results have nothing to plot.
+  // trend chart — dominant above the fold, floating pop-up on point tap
   const numericRows = rows.filter((r) => r.value_canonical != null);
   const card = el("div", { class: "card" });
   if (qual || !numericRows.length) {
@@ -1923,32 +2199,32 @@ function zoneLegend(zones, value, canonical_unit) {
       : "No data points."));
   } else if (numericRows.length) {
     const wrap = el("div", { class: "chart-wrap" });
-    // Same zones as the range bar, so the chart tells the identical story.
     wrap.append(trendChart(numericRows, { unit: displayUnit, zones, convert }));
     card.append(wrap);
   }
   main.append(card);
 
-  // AI Generated Summary (above the tabs)
-  if (last) {
+  // On desktop, show AI summary block; on mobile keep screen visual & uncluttered (available via (i) Info button)
+  if (last && !isNarrow()) {
     main.append(aiSummaryBlock(t, member));
   }
 
   // tabs
-  state._detail.tab = state._detail.tab || "description";
-  const tabNames = [["description", "Description"], ["results", "Your Results"], ["family", "Family"], ["related", "Related Tests"]];
-  const tabContent = el("div", { style: "margin-top:18px" });
+  const tabNames = isNarrow()
+    ? [["results", "History"], ["family", "Family"], ["related", "Related"], ["description", "About"]]
+    : [["description", "Description"], ["results", "Your Results"], ["family", "Family"], ["related", "Related Tests"]];
+  const tabContent = el("div", { style: "margin-top:16px" });
   const tabs = el("div", { class: "tabs" }, tabNames.map(([key, label]) =>
     el("button", { class: "tab" + (state._detail.tab === key ? " active" : ""), onclick: () => { state._detail.tab = key; paintTab(); tabs.querySelectorAll(".tab").forEach((b, i) => b.classList.toggle("active", tabNames[i][0] === key)); } }, label)
   ));
-  main.append(el("div", { style: "margin-top:22px" }, [tabs, tabContent]));
+  main.append(el("div", { style: "margin-top:20px" }, [tabs, tabContent]));
 
   function paintTab() {
     tabContent.innerHTML = "";
     if (state._detail.tab === "description") tabContent.append(descriptionSection(t));
     else if (state._detail.tab === "related") tabContent.append(relatedSection(member, summary, t));
     else if (state._detail.tab === "family") tabContent.append(familySection(t, displayUnit, convert));
-    else tabContent.append(resultsSection(t, rows, convert, displayUnit));
+    else tabContent.append(el("div", { class: "table-scroll-wrap" }, resultsSection(t, rows, convert, displayUnit)));
   }
   paintTab();
 }
@@ -3994,10 +4270,31 @@ async function renderReport(main) {
   const { member } = state._report;
   const summary = await api(`/members/${member.id}/summary`);
 
-  main.append(el("div", { class: "no-print", style: "display:flex;gap:10px;margin-bottom:20px;align-items:center" }, [
+  const downloadCsv = async () => {
+    try {
+      const headers = {};
+      const tok = localStorage.getItem("unlock_token");
+      if (tok) headers["X-Unlock"] = tok;
+      const resp = await fetch(`/api/members/${member.id}/export.csv`, { headers });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${(member.name || "member").replace(/[^a-z0-9_-]/gi, "_")}_labs.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      toast("CSV export failed: " + e.message);
+    }
+  };
+
+  main.append(el("div", { class: "no-print", style: "display:flex;gap:10px;margin-bottom:20px;align-items:center;flex-wrap:wrap" }, [
     el("button", { class: "back", style: "padding:0", onclick: () => { navigateBack(); } }, "← Back"),
     el("span", { class: "spacer" }),
-    el("a", { class: "btn", href: `/api/members/${member.id}/export.csv` }, "⬇ Export CSV"),
+    el("button", { class: "btn", onclick: downloadCsv }, "⬇ Export CSV"),
     el("button", { class: "btn btn-primary", onclick: () => window.print() }, "🖨 Print / Save PDF"),
   ]));
 
@@ -4017,6 +4314,15 @@ async function renderReport(main) {
   const attention = summary.filter((s) => ["red", "amber"].includes(statusOf(s)));
   const mkTable = (items, withPrev) => {
     const table = el("table");
+    const cg = el("colgroup", {}, [
+      el("col", { style: "width:28%" }),
+      el("col", { style: "width:16%" }),
+      withPrev ? el("col", { style: "width:12%" }) : null,
+      el("col", { style: "width:16%" }),
+      el("col", { style: "width:14%" }),
+      el("col", { style: "width:14%" }),
+    ].filter(Boolean));
+    table.append(cg);
     table.append(el("thead", {}, el("tr", {}, [
       el("th", {}, "Biomarker"), el("th", {}, "Latest"), withPrev ? el("th", {}, "Previous") : null,
       el("th", {}, "Reference"), el("th", {}, "Status"), el("th", {}, "Last tested"),
@@ -4034,7 +4340,7 @@ async function renderReport(main) {
       ].filter(Boolean)));
     }
     table.append(tb);
-    return table;
+    return el("div", { class: "table-scroll-wrap" }, table);
   };
 
   if (attention.length) {
@@ -4421,20 +4727,20 @@ async function buildModelEvaluationPanel(container) {
         el("div", { class: "card", style: "padding:12px; text-align:center; background: var(--panel-2);" }, [
           el("div", { style: "font-size:12px; color:var(--text-secondary);" }, "Total Tokens"),
           el("div", { style: "font-size:18px; font-weight:700; margin:4px 0;" }, `${s.baseline_total_tokens} ➔ ${s.candidate_total_tokens}`),
-          el("div", { style: "font-size:11px;" }, () => {
+          el("div", { style: "font-size:11px;" }, (() => {
             const diff = s.candidate_total_tokens - s.baseline_total_tokens;
             const pct = s.baseline_total_tokens > 0 ? (diff / s.baseline_total_tokens * 100).toFixed(1) : "0";
             return (diff >= 0 ? "+" : "") + diff + ` (${pct}%)`;
-          })
+          })())
         ]),
         el("div", { class: "card", style: "padding:12px; text-align:center; background: var(--panel-2);" }, [
           el("div", { style: "font-size:12px; color:var(--text-secondary);" }, "Avg Latency"),
           el("div", { style: "font-size:20px; font-weight:700; margin:4px 0;" }, `${s.baseline_avg_latency_ms}ms ➔ ${s.candidate_avg_latency_ms}ms`),
-          el("div", { style: "font-size:11px;" }, () => {
+          el("div", { style: "font-size:11px;" }, (() => {
             const diff = s.candidate_avg_latency_ms - s.baseline_avg_latency_ms;
             const pct = s.baseline_avg_latency_ms > 0 ? (diff / s.baseline_avg_latency_ms * 100).toFixed(1) : "0";
             return (diff >= 0 ? "+" : "") + diff + `ms (${pct}%)`;
-          })
+          })())
         ])
       ]);
 
@@ -5103,8 +5409,8 @@ function renderMarkdown(md) {
   html = html.replace(/\*([^*]+)\*/g, '<em>$1</em>');
   html = html.replace(/_([^_]+)_/g, '<em>$1</em>');
 
-  // Blockquotes
-  html = html.replace(/^> (.*$)/gim, '<blockquote class="md-quote">$1</blockquote>');
+  // Blockquotes (match HTML-escaped &gt;)
+  html = html.replace(/^&gt; (.*$)/gim, '<blockquote class="md-quote">$1</blockquote>');
 
   // Unordered lists
   html = html.replace(/(?:^[ \t]*[\*\-][ \t]+(.+)$)+/gim, (match) => {
@@ -5174,13 +5480,20 @@ async function openAsk(member) {
     contextText = `Including tests from ${minD === maxD ? minD : minD + " – " + maxD} (${summary.length} biomarkers)`;
   }
 
-  const backdrop = el("div", { class: "drawer-backdrop" });
-  const drawer = el("div", { class: "drawer" });
+  const desktopDock = window.innerWidth > 860;
+  // Remove any previously docked drawer first
+  const existing = document.querySelector(".drawer-backdrop");
+  if (existing) existing.remove();
+  document.body.classList.remove("ask-ai-docked");
+
+  const backdrop = el("div", { class: "drawer-backdrop" + (desktopDock ? " docked" : "") });
+  const drawer = el("div", { class: "drawer" + (desktopDock ? " docked" : "") });
 
   const closeDrawer = () => {
     drawer.classList.remove("open");
     backdrop.classList.remove("open");
-    setTimeout(() => { backdrop.remove(); }, 280);
+    document.body.classList.remove("ask-ai-docked");
+    setTimeout(() => { backdrop.remove(); }, desktopDock ? 50 : 280);
     document.removeEventListener("keydown", onKeyDown);
   };
 
@@ -5189,7 +5502,9 @@ async function openAsk(member) {
   };
   document.addEventListener("keydown", onKeyDown);
 
-  backdrop.onclick = (e) => { if (e.target === backdrop) closeDrawer(); };
+  if (!desktopDock) {
+    backdrop.onclick = (e) => { if (e.target === backdrop) closeDrawer(); };
+  }
 
   const head = el("div", { class: "drawer-head" }, [
     el("h3", { class: "drawer-title" }, [
@@ -5241,7 +5556,12 @@ async function openAsk(member) {
 
   drawer.append(head, contextBar, body, footer);
   backdrop.append(drawer);
-  $("#modal-root").append(backdrop);
+  if (desktopDock) {
+    document.body.classList.add("ask-ai-docked");
+    document.body.append(backdrop);
+  } else {
+    $("#modal-root").append(backdrop);
+  }
 
   requestAnimationFrame(() => {
     backdrop.classList.add("open");
@@ -5284,14 +5604,32 @@ async function openAsk(member) {
 }
 
 // ---------------- modal + member creation ----------------
+let _modalEscHandler = null;
 function openModal(title, bodyChildren, actions) {
+  closeModal();
   const backdrop = el("div", { class: "modal-backdrop", onclick: (e) => { if (e.target === backdrop) closeModal(); } });
-  const modal = el("div", { class: "modal" }, [el("h3", {}, title), ...bodyChildren, el("div", { class: "modal-actions" }, actions)]);
+  const head = el("div", { class: "modal-head-sticky" }, [
+    el("h3", {}, title),
+    el("button", { class: "modal-close-btn", "aria-label": "Close dialog", onclick: closeModal }, "✕"),
+  ]);
+  const bodyWrap = el("div", { class: "modal-body-scroll" }, bodyChildren);
+  const foot = actions && actions.length
+    ? el("div", { class: "modal-actions modal-actions-sticky" }, actions)
+    : null;
+  const modal = el("div", { class: "modal", role: "dialog", "aria-modal": "true" }, [head, bodyWrap, foot].filter(Boolean));
   backdrop.append(modal);
   $("#modal-root").append(backdrop);
+  _modalEscHandler = (e) => { if (e.key === "Escape") closeModal(); };
+  document.addEventListener("keydown", _modalEscHandler);
   return modal;
 }
-function closeModal() { $("#modal-root").innerHTML = ""; }
+function closeModal() {
+  if (_modalEscHandler) {
+    document.removeEventListener("keydown", _modalEscHandler);
+    _modalEscHandler = null;
+  }
+  $("#modal-root").innerHTML = "";
+}
 
 function openAddMember() {
   const name = el("input", { type: "text", placeholder: "e.g. Priya" });
